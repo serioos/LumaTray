@@ -1,0 +1,92 @@
+name: Build LumaTray (Windows 11)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Portable Windows EXE (${{ matrix.rid }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [ win-x64, win-arm64 ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore dependencies
+        run: dotnet restore src/LumaTray/LumaTray.csproj -r ${{ matrix.rid }}
+
+      - name: Publish self-contained single-file portable EXE
+        run: >
+          dotnet publish src/LumaTray/LumaTray.csproj
+          -c Release
+          -r ${{ matrix.rid }}
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true
+          -o publish/standalone-${{ matrix.rid }}
+
+      - name: Publish framework-dependent lite EXE (.NET 8 Desktop Runtime)
+        run: >
+          dotnet publish src/LumaTray/LumaTray.csproj
+          -c Release
+          -r ${{ matrix.rid }}
+          --self-contained false
+          -p:PublishSingleFile=true
+          -o publish/lite-${{ matrix.rid }}
+
+      - name: Package portable ZIP archives
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item README.md publish/standalone-${{ matrix.rid }}/README.md
+          Copy-Item README.md publish/lite-${{ matrix.rid }}/README.md
+          Compress-Archive -Path "publish/standalone-${{ matrix.rid }}/*" -DestinationPath "dist/LumaTray-${{ matrix.rid }}-portable.zip" -Force
+          Compress-Archive -Path "publish/lite-${{ matrix.rid }}/*" -DestinationPath "dist/LumaTray-${{ matrix.rid }}-lite.zip" -Force
+
+      - name: Upload standalone portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumaTray-${{ matrix.rid }}-portable
+          path: dist/LumaTray-${{ matrix.rid }}-portable.zip
+
+      - name: Upload lite artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumaTray-${{ matrix.rid }}-lite
+          path: dist/LumaTray-${{ matrix.rid }}-lite.zip
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*.zip
