@@ -50,6 +50,7 @@ jobs:
           -r ${{ matrix.rid }}
           --self-contained false
           -p:PublishSingleFile=true
+          -p:EnableCompressionInSingleFile=false
           -o publish/lite-${{ matrix.rid }}
 
       - name: Package portable ZIP archives

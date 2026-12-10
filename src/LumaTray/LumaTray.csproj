@@ -17,7 +17,6 @@
     <Product>LumaTray</Product>
     <Description>Lightweight, portable Windows 11 display color adjustment tool for the system tray.</Description>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
-    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
