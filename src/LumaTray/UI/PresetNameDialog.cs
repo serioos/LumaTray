@@ -8,6 +8,7 @@ namespace LumaTray.UI;
 
 public sealed class PresetNameDialog : Form
 {
+    private readonly Font _dialogFont;
     private readonly TextBox _nameBox;
     private readonly TextBox _descriptionBox;
 
@@ -16,23 +17,25 @@ public sealed class PresetNameDialog : Form
 
     public PresetNameDialog(string initialName = "", string initialDescription = "")
     {
+        AutoScaleMode = AutoScaleMode.Dpi;
         Text = "Save Custom Preset";
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(360, 178);
-        BackColor = Color.FromArgb(24, 26, 32);
-        ForeColor = Color.FromArgb(238, 241, 248);
-        Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+        BackColor = ThemeColors.BgWindow;
+        ForeColor = ThemeColors.TextPrimary;
+        _dialogFont = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+        Font = _dialogFont;
+        ClientSize = new Size(360, 184);
 
         var nameLabel = new Label
         {
             Text = "Preset Name",
             Location = new Point(16, 14),
             AutoSize = true,
-            ForeColor = Color.FromArgb(196, 203, 218)
+            ForeColor = ThemeColors.TextLabel
         };
 
         _nameBox = new TextBox
@@ -40,39 +43,39 @@ public sealed class PresetNameDialog : Form
             Text = initialName,
             Location = new Point(16, 36),
             Size = new Size(328, 26),
-            BackColor = Color.FromArgb(35, 39, 48),
-            ForeColor = Color.White,
+            BackColor = ThemeColors.BgInput,
+            ForeColor = ThemeColors.TextPrimary,
             BorderStyle = BorderStyle.FixedSingle,
-            MaxLength = 48
+            MaxLength = StorageService.MaxPresetNameLength
         };
 
         var descLabel = new Label
         {
             Text = "Description (optional)",
-            Location = new Point(16, 72),
+            Location = new Point(16, 74),
             AutoSize = true,
-            ForeColor = Color.FromArgb(196, 203, 218)
+            ForeColor = ThemeColors.TextLabel
         };
 
         _descriptionBox = new TextBox
         {
             Text = initialDescription,
-            Location = new Point(16, 94),
+            Location = new Point(16, 96),
             Size = new Size(328, 26),
-            BackColor = Color.FromArgb(35, 39, 48),
-            ForeColor = Color.White,
+            BackColor = ThemeColors.BgInput,
+            ForeColor = ThemeColors.TextPrimary,
             BorderStyle = BorderStyle.FixedSingle,
-            MaxLength = 120
+            MaxLength = StorageService.MaxPresetDescriptionLength
         };
 
         var saveButton = new Button
         {
             Text = "Save",
             DialogResult = DialogResult.OK,
-            Location = new Point(182, 134),
+            Location = new Point(182, 138),
             Size = new Size(76, 30),
             FlatStyle = FlatStyle.Flat,
-            BackColor = Color.FromArgb(56, 130, 246),
+            BackColor = ThemeColors.AccentBlue,
             ForeColor = Color.White,
             Cursor = Cursors.Hand
         };
@@ -82,11 +85,11 @@ public sealed class PresetNameDialog : Form
         {
             Text = "Cancel",
             DialogResult = DialogResult.Cancel,
-            Location = new Point(268, 134),
+            Location = new Point(268, 138),
             Size = new Size(76, 30),
             FlatStyle = FlatStyle.Flat,
-            BackColor = Color.FromArgb(46, 51, 62),
-            ForeColor = Color.FromArgb(228, 232, 240),
+            BackColor = ThemeColors.BgInput,
+            ForeColor = ThemeColors.TextPrimary,
             Cursor = Cursors.Hand
         };
         cancelButton.FlatAppearance.BorderSize = 0;
@@ -119,5 +122,14 @@ public sealed class PresetNameDialog : Form
         NativeMethods.DwmSetWindowAttribute(Handle, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, Marshal.SizeOf<int>());
         int round = NativeMethods.DWMWCP_ROUND;
         NativeMethods.DwmSetWindowAttribute(Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref round, Marshal.SizeOf<int>());
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _dialogFont.Dispose();
+        }
+        base.Dispose(disposing);
     }
 }

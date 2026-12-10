@@ -35,9 +35,9 @@ internal static class NativeMethods
 
         public GammaRamp Clone() => new()
         {
-            Red = (ushort[])Red.Clone(),
-            Green = (ushort[])Green.Clone(),
-            Blue = (ushort[])Blue.Clone()
+            Red = Red is { Length: 256 } ? (ushort[])Red.Clone() : new ushort[256],
+            Green = Green is { Length: 256 } ? (ushort[])Green.Clone() : new ushort[256],
+            Blue = Blue is { Length: 256 } ? (ushort[])Blue.Clone() : new ushort[256]
         };
     }
 
@@ -71,7 +71,7 @@ internal static class NativeMethods
 
     [DllImport("Magnification.dll", CallingConvention = CallingConvention.StdCall, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool MagSetFullscreenColorEffect(ref MagColorEffect pEffect);
+    public static extern bool MagSetFullscreenColorEffect([In] ref MagColorEffect pEffect);
 
     [DllImport("gdi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern IntPtr CreateDC(string lpszDriver, string lpszDevice, string? lpszOutput, IntPtr lpInitData);
@@ -86,7 +86,7 @@ internal static class NativeMethods
 
     [DllImport("gdi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool SetDeviceGammaRamp(IntPtr hdc, ref GammaRamp lpRamp);
+    public static extern bool SetDeviceGammaRamp(IntPtr hdc, [In] ref GammaRamp lpRamp);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -97,6 +97,10 @@ internal static class NativeMethods
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool DestroyIcon(IntPtr hIcon);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern uint RegisterWindowMessage(string lpString);

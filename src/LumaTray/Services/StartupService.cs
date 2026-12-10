@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using Microsoft.Win32;
 
 namespace LumaTray.Services;
@@ -14,7 +15,22 @@ public static class StartupService
         {
             using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
             string? value = key?.GetValue(ValueName) as string;
-            return !string.IsNullOrWhiteSpace(value);
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return false;
+            }
+
+            string? currentExe = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(currentExe))
+            {
+                return true;
+            }
+
+            string registeredExe = ExtractExecutablePath(value);
+            return string.Equals(
+                Path.GetFullPath(registeredExe),
+                Path.GetFullPath(currentExe),
+                StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
@@ -26,8 +42,7 @@ public static class StartupService
     {
         try
         {
-            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true)
-                                     ?? Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
+            using RegistryKey? key = Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
             if (key is null)
             {
                 return false;
@@ -61,5 +76,21 @@ public static class StartupService
         {
             return false;
         }
+    }
+
+    private static string ExtractExecutablePath(string command)
+    {
+        string trimmed = command.Trim();
+        if (trimmed.StartsWith('"'))
+        {
+            int endQuote = trimmed.IndexOf('"', 1);
+            if (endQuote > 1)
+            {
+                return trimmed[1..endQuote];
+            }
+        }
+
+        int firstSpace = trimmed.IndexOf(' ');
+        return firstSpace > 0 ? trimmed[..firstSpace] : trimmed;
     }
 }

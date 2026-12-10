@@ -13,6 +13,9 @@ public static class ColorMatrixMath
     private const double LumaG = 0.7152;
     private const double LumaB = 0.0722;
 
+    // Precomputed 6500K reference point
+    private static readonly (double R, double G, double B) Ref6500 = RawKelvinToRgb(ColorSettings.DefaultTemperature);
+
     public static float[] BuildIdentityMatrix()
     {
         float[] m = new float[25];
@@ -32,18 +35,26 @@ public static class ColorMatrixMath
     public static float[] BuildColorEffectMatrix(ColorSettings rawSettings)
     {
         ColorSettings s = rawSettings.Clamped();
+        if (s.IsMatrixNeutral())
+        {
+            return BuildIdentityMatrix();
+        }
 
-        double[,] result = Identity5x5();
+        Span<double> result = stackalloc double[25];
+        Span<double> step = stackalloc double[25];
+        Span<double> scratch = stackalloc double[25];
+
+        SetIdentity(result);
 
         // 1. Color temperature (Kelvin)
         if (s.ColorTemperature != ColorSettings.DefaultTemperature)
         {
             (double tr, double tg, double tb) = KelvinToNormalizedRgb(s.ColorTemperature);
-            double[,] tempMat = Identity5x5();
-            tempMat[0, 0] = tr;
-            tempMat[1, 1] = tg;
-            tempMat[2, 2] = tb;
-            result = Multiply5x5(result, tempMat);
+            SetIdentity(step);
+            step[0] = tr;
+            step[6] = tg;
+            step[12] = tb;
+            MultiplyInPlace(result, step, scratch);
         }
 
         // 2. Hue rotation (degrees around neutral gray axis (1, 1, 1))
@@ -55,20 +66,20 @@ public static class ColorMatrixMath
             double k = (1.0 - cos) / 3.0;
             double q = sin / Math.Sqrt(3.0);
 
-            double[,] hueMat = Identity5x5();
-            hueMat[0, 0] = cos + k;
-            hueMat[0, 1] = k + q;
-            hueMat[0, 2] = k - q;
+            SetIdentity(step);
+            step[0] = cos + k;
+            step[1] = k + q;
+            step[2] = k - q;
 
-            hueMat[1, 0] = k - q;
-            hueMat[1, 1] = cos + k;
-            hueMat[1, 2] = k + q;
+            step[5] = k - q;
+            step[6] = cos + k;
+            step[7] = k + q;
 
-            hueMat[2, 0] = k + q;
-            hueMat[2, 1] = k - q;
-            hueMat[2, 2] = cos + k;
+            step[10] = k + q;
+            step[11] = k - q;
+            step[12] = cos + k;
 
-            result = Multiply5x5(result, hueMat);
+            MultiplyInPlace(result, step, scratch);
         }
 
         // 3. Saturation (Rec. 709 luminance-preserving)
@@ -80,20 +91,20 @@ public static class ColorMatrixMath
             double sg = inv * LumaG;
             double sb = inv * LumaB;
 
-            double[,] satMat = Identity5x5();
-            satMat[0, 0] = sr + sat;
-            satMat[0, 1] = sr;
-            satMat[0, 2] = sr;
+            SetIdentity(step);
+            step[0] = sr + sat;
+            step[1] = sr;
+            step[2] = sr;
 
-            satMat[1, 0] = sg;
-            satMat[1, 1] = sg + sat;
-            satMat[1, 2] = sg;
+            step[5] = sg;
+            step[6] = sg + sat;
+            step[7] = sg;
 
-            satMat[2, 0] = sb;
-            satMat[2, 1] = sb;
-            satMat[2, 2] = sb + sat;
+            step[10] = sb;
+            step[11] = sb;
+            step[12] = sb + sat;
 
-            result = Multiply5x5(result, satMat);
+            MultiplyInPlace(result, step, scratch);
         }
 
         // 4. Contrast (scale around 0.5 midpoint)
@@ -102,36 +113,33 @@ public static class ColorMatrixMath
             double c = s.Contrast / 100.0;
             double offset = 0.5 * (1.0 - c);
 
-            double[,] contrastMat = Identity5x5();
-            contrastMat[0, 0] = c;
-            contrastMat[1, 1] = c;
-            contrastMat[2, 2] = c;
-            contrastMat[4, 0] = offset;
-            contrastMat[4, 1] = offset;
-            contrastMat[4, 2] = offset;
+            SetIdentity(step);
+            step[0] = c;
+            step[6] = c;
+            step[12] = c;
+            step[20] = offset;
+            step[21] = offset;
+            step[22] = offset;
 
-            result = Multiply5x5(result, contrastMat);
+            MultiplyInPlace(result, step, scratch);
         }
 
         // 5. Brightness (offset in [-0.5, +0.5] mapped cleanly to [-0.35, +0.35] so extremes stay usable)
         if (s.Brightness != ColorSettings.DefaultBrightness)
         {
             double b = (s.Brightness / 100.0) * 0.70;
-            double[,] brightMat = Identity5x5();
-            brightMat[4, 0] = b;
-            brightMat[4, 1] = b;
-            brightMat[4, 2] = b;
+            SetIdentity(step);
+            step[20] = b;
+            step[21] = b;
+            step[22] = b;
 
-            result = Multiply5x5(result, brightMat);
+            MultiplyInPlace(result, step, scratch);
         }
 
         float[] flat = new float[25];
-        for (int r = 0; r < 5; r++)
+        for (int i = 0; i < 25; i++)
         {
-            for (int c = 0; c < 5; c++)
-            {
-                flat[r * 5 + c] = (float)result[r, c];
-            }
+            flat[i] = (float)result[i];
         }
 
         return flat;
@@ -150,11 +158,10 @@ public static class ColorMatrixMath
         }
 
         (double r, double g, double b) = RawKelvinToRgb(clamped);
-        (double r65, double g65, double b65) = RawKelvinToRgb(ColorSettings.DefaultTemperature);
 
-        double nr = r / r65;
-        double ng = g / g65;
-        double nb = b / b65;
+        double nr = r / Ref6500.R;
+        double ng = g / Ref6500.G;
+        double nb = b / Ref6500.B;
 
         // Normalize so the strongest channel is 1.0 (prevents highlight clipping)
         double maxChannel = Math.Max(nr, Math.Max(ng, nb));
@@ -195,8 +202,10 @@ public static class ColorMatrixMath
 
     internal static NativeMethods.GammaRamp BuildGammaRamp(double gamma, NativeMethods.GammaRamp? baseline)
     {
-        double clampedGamma = Math.Clamp(gamma, ColorSettings.MinGamma, ColorSettings.MaxGamma);
-        double invGamma = 1.0 / clampedGamma;
+        double safeGamma = double.IsFinite(gamma)
+            ? Math.Clamp(gamma, ColorSettings.MinGamma, ColorSettings.MaxGamma)
+            : ColorSettings.DefaultGamma;
+        double invGamma = 1.0 / safeGamma;
 
         var ramp = new NativeMethods.GammaRamp
         {
@@ -205,15 +214,24 @@ public static class ColorMatrixMath
             Blue = new ushort[256]
         };
 
-        for (int i = 0; i < 256; i++)
+        bool hasBaseline = baseline.HasValue &&
+                           baseline.Value.Red is { Length: 256 } &&
+                           baseline.Value.Green is { Length: 256 } &&
+                           baseline.Value.Blue is { Length: 256 };
+
+        if (hasBaseline)
         {
-            if (baseline.HasValue && baseline.Value.Red is { Length: 256 })
+            NativeMethods.GammaRamp baseRamp = baseline!.Value;
+            for (int i = 0; i < 256; i++)
             {
-                ramp.Red[i] = ApplyGammaToValue(baseline.Value.Red[i], invGamma);
-                ramp.Green[i] = ApplyGammaToValue(baseline.Value.Green[i], invGamma);
-                ramp.Blue[i] = ApplyGammaToValue(baseline.Value.Blue[i], invGamma);
+                ramp.Red[i] = ApplyGammaToValue(baseRamp.Red[i], invGamma);
+                ramp.Green[i] = ApplyGammaToValue(baseRamp.Green[i], invGamma);
+                ramp.Blue[i] = ApplyGammaToValue(baseRamp.Blue[i], invGamma);
             }
-            else
+        }
+        else
+        {
+            for (int i = 0; i < 256; i++)
             {
                 double normalized = i / 255.0;
                 ushort val = (ushort)Math.Clamp(Math.Round(Math.Pow(normalized, invGamma) * 65535.0), 0.0, 65535.0);
@@ -233,31 +251,32 @@ public static class ColorMatrixMath
         return (ushort)Math.Clamp(Math.Round(adjusted * 65535.0), 0.0, 65535.0);
     }
 
-    private static double[,] Identity5x5()
+    private static void SetIdentity(Span<double> m)
     {
-        double[,] m = new double[5, 5];
-        for (int i = 0; i < 5; i++)
-        {
-            m[i, i] = 1.0;
-        }
-        return m;
+        m.Clear();
+        m[0] = 1.0;
+        m[6] = 1.0;
+        m[12] = 1.0;
+        m[18] = 1.0;
+        m[24] = 1.0;
     }
 
-    private static double[,] Multiply5x5(double[,] a, double[,] b)
+    private static void MultiplyInPlace(Span<double> a, ReadOnlySpan<double> b, Span<double> scratch)
     {
-        double[,] res = new double[5, 5];
         for (int r = 0; r < 5; r++)
         {
+            int rowOffset = r * 5;
             for (int c = 0; c < 5; c++)
             {
                 double sum = 0.0;
                 for (int k = 0; k < 5; k++)
                 {
-                    sum += a[r, k] * b[k, c];
+                    sum += a[rowOffset + k] * b[k * 5 + c];
                 }
-                res[r, c] = sum;
+                scratch[rowOffset + c] = sum;
             }
         }
-        return res;
+
+        scratch.CopyTo(a);
     }
 }

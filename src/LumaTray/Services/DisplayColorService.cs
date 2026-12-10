@@ -7,52 +7,175 @@ namespace LumaTray.Services;
 
 public sealed class DisplayColorService : IDisposable
 {
+    private readonly object _syncLock = new();
     private readonly Dictionary<string, NativeMethods.GammaRamp> _originalGammaRamps = new(StringComparer.OrdinalIgnoreCase);
+    private List<string> _cachedDisplayDevices = [];
     private NativeMethods.GammaRamp? _fallbackPrimaryRamp;
     private bool _magnificationInitialized;
     private bool _disposed;
 
-    public bool IsMagnificationAvailable => _magnificationInitialized;
+    private bool _hasApplied;
+    private bool _lastAppliedEnabled;
+    private ColorSettings _lastAppliedSettings = ColorSettings.Neutral();
+    private bool _lastMatrixOk;
+    private bool _lastGammaOk = true;
+    private bool _fallbackGammaApplied;
+
+    public bool IsMagnificationAvailable
+    {
+        get
+        {
+            lock (_syncLock)
+            {
+                return _magnificationInitialized;
+            }
+        }
+    }
+
     public string LastStatusNote { get; private set; } = "Ready";
 
     public void Initialize()
     {
-        _magnificationInitialized = NativeMethods.MagInitialize();
-        CaptureOriginalGammaRamps();
-        LastStatusNote = _magnificationInitialized
-            ? "Hardware color matrix & gamma ready"
-            : "Magnification API unavailable; gamma-only fallback active";
+        lock (_syncLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _magnificationInitialized = NativeMethods.MagInitialize();
+            _cachedDisplayDevices = EnumerateActiveDisplayDevices();
+            CaptureOriginalGammaRampsLocked(_cachedDisplayDevices, clearExisting: true);
+            LastStatusNote = _magnificationInitialized
+                ? "Hardware color matrix & gamma ready"
+                : "Magnification API unavailable; gamma-only fallback active";
+        }
     }
 
-    public void Apply(ColorSettings settings, bool enabled)
+    public void Apply(ColorSettings settings, bool enabled, bool forceReapply = false)
     {
-        if (_disposed)
+        lock (_syncLock)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        if (!enabled)
+            if (!enabled)
+            {
+                if (forceReapply || !_hasApplied || _lastAppliedEnabled)
+                {
+                    ResetToSystemDefaultsLocked();
+                    _hasApplied = true;
+                    _lastAppliedEnabled = false;
+                    _lastAppliedSettings = settings.Clamped();
+                }
+
+                LastStatusNote = "Effect bypassed (native display)";
+                return;
+            }
+
+            ColorSettings clamped = settings.Clamped();
+            bool needMatrixUpdate = forceReapply || !_hasApplied || !_lastAppliedEnabled || !_lastAppliedSettings.MatrixEquals(clamped);
+            bool needGammaUpdate = forceReapply || !_hasApplied || !_lastAppliedEnabled || !_lastAppliedSettings.GammaEquals(clamped);
+
+            bool matrixOk = _lastMatrixOk;
+            if (_magnificationInitialized)
+            {
+                if (needMatrixUpdate)
+                {
+                    float[] matrix = clamped.IsMatrixNeutral()
+                        ? ColorMatrixMath.BuildIdentityMatrix()
+                        : ColorMatrixMath.BuildColorEffectMatrix(clamped);
+
+                    var effect = new NativeMethods.MagColorEffect { Transform = matrix };
+                    matrixOk = NativeMethods.MagSetFullscreenColorEffect(ref effect);
+                }
+            }
+            else
+            {
+                matrixOk = false;
+            }
+
+            bool gammaOk = _lastGammaOk;
+            if (needGammaUpdate)
+            {
+                gammaOk = ApplyGammaToAllDisplaysLocked(clamped.Gamma);
+            }
+
+            _hasApplied = true;
+            _lastAppliedEnabled = true;
+            _lastAppliedSettings = clamped;
+            _lastMatrixOk = matrixOk;
+            _lastGammaOk = gammaOk;
+
+            UpdateStatusNoteLocked(clamped, matrixOk, gammaOk);
+        }
+    }
+
+    public void OnDisplayTopologyChanged()
+    {
+        lock (_syncLock)
         {
-            ResetToSystemDefaults();
-            LastStatusNote = "Effect bypassed (native display)";
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _cachedDisplayDevices = EnumerateActiveDisplayDevices();
+            CaptureOriginalGammaRampsLocked(_cachedDisplayDevices, clearExisting: false);
+
+            if (_hasApplied)
+            {
+                Apply(_lastAppliedSettings, _lastAppliedEnabled, forceReapply: true);
+            }
         }
+    }
 
-        ColorSettings clamped = settings.Clamped();
-        bool matrixOk = true;
-        bool gammaOk = true;
+    public void ReapplyCurrentState()
+    {
+        lock (_syncLock)
+        {
+            if (_disposed || !_hasApplied)
+            {
+                return;
+            }
 
+            Apply(_lastAppliedSettings, _lastAppliedEnabled, forceReapply: true);
+        }
+    }
+
+    public void ResetToSystemDefaults()
+    {
+        lock (_syncLock)
+        {
+            ResetToSystemDefaultsLocked();
+        }
+    }
+
+    private void ResetToSystemDefaultsLocked()
+    {
         if (_magnificationInitialized)
         {
-            float[] matrix = clamped.IsNeutral()
-                ? ColorMatrixMath.BuildIdentityMatrix()
-                : ColorMatrixMath.BuildColorEffectMatrix(clamped);
-
-            var effect = new NativeMethods.MagColorEffect { Transform = matrix };
-            matrixOk = NativeMethods.MagSetFullscreenColorEffect(ref effect);
+            var identity = new NativeMethods.MagColorEffect
+            {
+                Transform = ColorMatrixMath.BuildIdentityMatrix()
+            };
+            NativeMethods.MagSetFullscreenColorEffect(ref identity);
         }
 
-        gammaOk = ApplyGammaToAllDisplays(clamped.Gamma);
+        RestoreOriginalGammaRampsLocked();
+    }
+
+    private void UpdateStatusNoteLocked(ColorSettings clamped, bool matrixOk, bool gammaOk)
+    {
+        if (!_magnificationInitialized)
+        {
+            LastStatusNote = gammaOk
+                ? "Gamma-only mode (Magnification API unavailable)"
+                : "Display driver blocked adjustment";
+            return;
+        }
 
         if (matrixOk && gammaOk)
         {
@@ -72,27 +195,20 @@ public sealed class DisplayColorService : IDisposable
         }
     }
 
-    public void ResetToSystemDefaults()
+    private void CaptureOriginalGammaRampsLocked(List<string> devices, bool clearExisting)
     {
-        if (_magnificationInitialized)
+        if (clearExisting)
         {
-            var identity = new NativeMethods.MagColorEffect
-            {
-                Transform = ColorMatrixMath.BuildIdentityMatrix()
-            };
-            NativeMethods.MagSetFullscreenColorEffect(ref identity);
+            _originalGammaRamps.Clear();
         }
-
-        RestoreOriginalGammaRamps();
-    }
-
-    private void CaptureOriginalGammaRamps()
-    {
-        _originalGammaRamps.Clear();
-        List<string> devices = EnumerateActiveDisplayDevices();
 
         foreach (string deviceName in devices)
         {
+            if (!clearExisting && _originalGammaRamps.ContainsKey(deviceName))
+            {
+                continue;
+            }
+
             IntPtr hdc = NativeMethods.CreateDC("DISPLAY", deviceName, null, IntPtr.Zero);
             if (hdc == IntPtr.Zero)
             {
@@ -113,7 +229,7 @@ public sealed class DisplayColorService : IDisposable
             }
         }
 
-        if (_originalGammaRamps.Count == 0)
+        if (_originalGammaRamps.Count == 0 && !_fallbackPrimaryRamp.HasValue)
         {
             IntPtr hdc = NativeMethods.GetDC(IntPtr.Zero);
             if (hdc != IntPtr.Zero)
@@ -134,18 +250,22 @@ public sealed class DisplayColorService : IDisposable
         }
     }
 
-    private bool ApplyGammaToAllDisplays(double gamma)
+    private bool ApplyGammaToAllDisplaysLocked(double gamma)
     {
         if (Math.Abs(gamma - ColorSettings.DefaultGamma) < 0.005)
         {
-            RestoreOriginalGammaRamps();
+            RestoreOriginalGammaRampsLocked();
             return true;
         }
 
-        List<string> devices = EnumerateActiveDisplayDevices();
+        if (_cachedDisplayDevices.Count == 0)
+        {
+            _cachedDisplayDevices = EnumerateActiveDisplayDevices();
+        }
+
         bool anyApplied = false;
 
-        foreach (string deviceName in devices)
+        foreach (string deviceName in _cachedDisplayDevices)
         {
             IntPtr hdc = NativeMethods.CreateDC("DISPLAY", deviceName, null, IntPtr.Zero);
             if (hdc == IntPtr.Zero)
@@ -180,6 +300,10 @@ public sealed class DisplayColorService : IDisposable
                 {
                     var ramp = ColorMatrixMath.BuildGammaRamp(gamma, _fallbackPrimaryRamp);
                     anyApplied = NativeMethods.SetDeviceGammaRamp(hdc, ref ramp);
+                    if (anyApplied)
+                    {
+                        _fallbackGammaApplied = true;
+                    }
                 }
                 finally
                 {
@@ -191,41 +315,52 @@ public sealed class DisplayColorService : IDisposable
         return anyApplied;
     }
 
-    private void RestoreOriginalGammaRamps()
+    private void RestoreOriginalGammaRampsLocked()
     {
-        if (_originalGammaRamps.Count > 0)
+        var targets = new HashSet<string>(_originalGammaRamps.Keys, StringComparer.OrdinalIgnoreCase);
+        foreach (string activeDevice in EnumerateActiveDisplayDevices())
         {
-            foreach (var kvp in _originalGammaRamps)
-            {
-                IntPtr hdc = NativeMethods.CreateDC("DISPLAY", kvp.Key, null, IntPtr.Zero);
-                if (hdc == IntPtr.Zero)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    var ramp = kvp.Value.Clone();
-                    NativeMethods.SetDeviceGammaRamp(hdc, ref ramp);
-                }
-                finally
-                {
-                    NativeMethods.DeleteDC(hdc);
-                }
-            }
-
-            return;
+            targets.Add(activeDevice);
         }
 
-        if (_fallbackPrimaryRamp.HasValue)
+        bool anyRestored = false;
+        foreach (string deviceName in targets)
+        {
+            IntPtr hdc = NativeMethods.CreateDC("DISPLAY", deviceName, null, IntPtr.Zero);
+            if (hdc == IntPtr.Zero)
+            {
+                continue;
+            }
+
+            try
+            {
+                NativeMethods.GammaRamp ramp = _originalGammaRamps.TryGetValue(deviceName, out var saved)
+                    ? saved.Clone()
+                    : ColorMatrixMath.BuildGammaRamp(ColorSettings.DefaultGamma, null);
+
+                if (NativeMethods.SetDeviceGammaRamp(hdc, ref ramp))
+                {
+                    anyRestored = true;
+                }
+            }
+            finally
+            {
+                NativeMethods.DeleteDC(hdc);
+            }
+        }
+
+        if (!anyRestored && (_fallbackPrimaryRamp.HasValue || _fallbackGammaApplied))
         {
             IntPtr hdc = NativeMethods.GetDC(IntPtr.Zero);
             if (hdc != IntPtr.Zero)
             {
                 try
                 {
-                    var ramp = _fallbackPrimaryRamp.Value.Clone();
+                    NativeMethods.GammaRamp ramp = _fallbackPrimaryRamp.HasValue
+                        ? _fallbackPrimaryRamp.Value.Clone()
+                        : ColorMatrixMath.BuildGammaRamp(ColorSettings.DefaultGamma, null);
                     NativeMethods.SetDeviceGammaRamp(hdc, ref ramp);
+                    _fallbackGammaApplied = false;
                 }
                 finally
                 {
@@ -275,22 +410,25 @@ public sealed class DisplayColorService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_syncLock)
         {
-            return;
-        }
-
-        _disposed = true;
-        try
-        {
-            ResetToSystemDefaults();
-        }
-        finally
-        {
-            if (_magnificationInitialized)
+            if (_disposed)
             {
-                NativeMethods.MagUninitialize();
-                _magnificationInitialized = false;
+                return;
+            }
+
+            _disposed = true;
+            try
+            {
+                ResetToSystemDefaultsLocked();
+            }
+            finally
+            {
+                if (_magnificationInitialized)
+                {
+                    NativeMethods.MagUninitialize();
+                    _magnificationInitialized = false;
+                }
             }
         }
     }

@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Reflection;
+using LumaTray.Services;
 
 namespace LumaTray.UI;
 
@@ -46,7 +47,14 @@ internal static class TrayIconHelper
         }
 
         IntPtr hIcon = bmp.GetHicon();
-        using Icon temp = Icon.FromHandle(hIcon);
-        return (Icon)temp.Clone();
+        try
+        {
+            using Icon temp = Icon.FromHandle(hIcon);
+            return (Icon)temp.Clone();
+        }
+        finally
+        {
+            NativeMethods.DestroyIcon(hIcon);
+        }
     }
 }

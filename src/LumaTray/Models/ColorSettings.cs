@@ -53,19 +53,24 @@ public sealed class ColorSettings
         Contrast = Math.Clamp(Contrast, MinContrast, MaxContrast),
         Saturation = Math.Clamp(Saturation, MinSaturation, MaxSaturation),
         Hue = Math.Clamp(Hue, MinHue, MaxHue),
-        Gamma = Math.Round(Math.Clamp(Gamma, MinGamma, MaxGamma), 2),
+        Gamma = double.IsFinite(Gamma)
+            ? Math.Round(Math.Clamp(Gamma, MinGamma, MaxGamma), 2)
+            : DefaultGamma,
         ColorTemperature = Math.Clamp(ColorTemperature, MinTemperature, MaxTemperature)
     };
 
-    public bool IsNeutral() =>
+    public bool IsMatrixNeutral() =>
         Brightness == DefaultBrightness &&
         Contrast == DefaultContrast &&
         Saturation == DefaultSaturation &&
         Hue == DefaultHue &&
-        Math.Abs(Gamma - DefaultGamma) < 0.005 &&
         ColorTemperature == DefaultTemperature;
 
-    public bool ValueEquals(ColorSettings? other)
+    public bool IsNeutral() =>
+        IsMatrixNeutral() &&
+        Math.Abs(Gamma - DefaultGamma) < 0.005;
+
+    public bool MatrixEquals(ColorSettings? other)
     {
         if (other is null)
         {
@@ -76,7 +81,19 @@ public sealed class ColorSettings
                Contrast == other.Contrast &&
                Saturation == other.Saturation &&
                Hue == other.Hue &&
-               Math.Abs(Gamma - other.Gamma) < 0.005 &&
                ColorTemperature == other.ColorTemperature;
     }
+
+    public bool GammaEquals(ColorSettings? other)
+    {
+        if (other is null)
+        {
+            return false;
+        }
+
+        return Math.Abs(Gamma - other.Gamma) < 0.005;
+    }
+
+    public bool ValueEquals(ColorSettings? other) =>
+        MatrixEquals(other) && GammaEquals(other);
 }

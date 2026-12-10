@@ -35,6 +35,32 @@ internal static class Program
 
         var storageService = new StorageService();
         using var displayService = new DisplayColorService();
+
+        void RestoreDisplayOnCrash()
+        {
+            try
+            {
+                displayService.ResetToSystemDefaults();
+            }
+            catch
+            {
+                // Best-effort restore during crash handling
+            }
+        }
+
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) =>
+        {
+            RestoreDisplayOnCrash();
+            MessageBox.Show(
+                $"LumaTray encountered an unexpected error and restored your default display settings:\n\n{e.Exception.Message}",
+                "LumaTray Error",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+            Application.Exit();
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, _) => RestoreDisplayOnCrash();
+
         displayService.Initialize();
 
         using var mainForm = new MainForm(displayService, storageService, startMinimizedArg);

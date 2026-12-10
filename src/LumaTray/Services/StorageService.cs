@@ -9,6 +9,19 @@ namespace LumaTray.Services;
 
 public sealed class StorageService
 {
+    public const int MaxPresetNameLength = 48;
+    public const int MaxPresetDescriptionLength = 120;
+
+    private static readonly string[] ColorSettingsKeys =
+    [
+        nameof(ColorSettings.Brightness),
+        nameof(ColorSettings.Contrast),
+        nameof(ColorSettings.Saturation),
+        nameof(ColorSettings.Hue),
+        nameof(ColorSettings.Gamma),
+        nameof(ColorSettings.ColorTemperature)
+    ];
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -33,11 +46,18 @@ public sealed class StorageService
         }
 
         // Fallback only if launched from a read-only directory (e.g., Program Files)
-        string fallbackDir = Path.Combine(
+        string localAppDataDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "LumaTray");
-        Directory.CreateDirectory(fallbackDir);
-        return fallbackDir;
+        if (TryEnsureWritableDirectory(localAppDataDir))
+        {
+            return localAppDataDir;
+        }
+
+        // Last-resort fallback to user temp directory
+        string tempDir = Path.Combine(Path.GetTempPath(), "LumaTray");
+        TryEnsureWritableDirectory(tempDir);
+        return tempDir;
     }
 
     private static bool TryEnsureWritableDirectory(string path)
@@ -45,7 +65,7 @@ public sealed class StorageService
         try
         {
             Directory.CreateDirectory(path);
-            string probe = Path.Combine(path, ".write_test");
+            string probe = Path.Combine(path, $".write_test_{Guid.NewGuid():N}");
             File.WriteAllText(probe, "ok");
             File.Delete(probe);
             return true;
@@ -85,7 +105,7 @@ public sealed class StorageService
         {
             Directory.CreateDirectory(DataDirectory);
             string json = JsonSerializer.Serialize(config, JsonOptions);
-            File.WriteAllText(ConfigPath, json);
+            WriteAllTextAtomic(ConfigPath, json);
         }
         catch
         {
@@ -120,7 +140,7 @@ public sealed class StorageService
         Directory.CreateDirectory(DataDirectory);
         List<ColorPreset> sanitized = SanitizeCustomPresets(customPresets);
         string json = JsonSerializer.Serialize(sanitized, JsonOptions);
-        File.WriteAllText(PresetsPath, json);
+        WriteAllTextAtomic(PresetsPath, json);
     }
 
     public void ExportPresetsToFile(string filePath, IEnumerable<ColorPreset> presets)
@@ -140,48 +160,47 @@ public sealed class StorageService
         };
 
         string json = JsonSerializer.Serialize(envelope, JsonOptions);
-        File.WriteAllText(filePath, json);
+        WriteAllTextAtomic(filePath, json);
     }
 
     public List<ColorPreset> ImportPresetsFromFile(string filePath)
     {
         string json = File.ReadAllText(filePath);
         using JsonDocument doc = JsonDocument.Parse(json);
+        JsonElement root = doc.RootElement;
 
         var imported = new List<ColorPreset>();
 
-        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+        if (root.ValueKind == JsonValueKind.Array)
         {
-            List<ColorPreset>? list = JsonSerializer.Deserialize<List<ColorPreset>>(json, JsonOptions);
+            List<ColorPreset>? list = root.Deserialize<List<ColorPreset>>(JsonOptions);
             if (list is not null)
             {
                 imported.AddRange(list);
             }
         }
-        else if (doc.RootElement.ValueKind == JsonValueKind.Object)
+        else if (root.ValueKind == JsonValueKind.Object)
         {
-            if (doc.RootElement.TryGetProperty("Presets", out _) ||
-                doc.RootElement.TryGetProperty("presets", out _))
+            if (HasPropertyIgnoreCase(root, nameof(PresetExportEnvelope.Presets)))
             {
-                PresetExportEnvelope? envelope = JsonSerializer.Deserialize<PresetExportEnvelope>(json, JsonOptions);
+                PresetExportEnvelope? envelope = root.Deserialize<PresetExportEnvelope>(JsonOptions);
                 if (envelope?.Presets is not null)
                 {
                     imported.AddRange(envelope.Presets);
                 }
             }
-            else if (doc.RootElement.TryGetProperty("Settings", out _) ||
-                     doc.RootElement.TryGetProperty("settings", out _))
+            else if (HasPropertyIgnoreCase(root, nameof(ColorPreset.Settings)))
             {
-                ColorPreset? single = JsonSerializer.Deserialize<ColorPreset>(json, JsonOptions);
+                ColorPreset? single = root.Deserialize<ColorPreset>(JsonOptions);
                 if (single is not null)
                 {
                     imported.Add(single);
                 }
             }
-            else
+            else if (HasAnyColorSettingsProperty(root))
             {
                 // Allow importing a raw ColorSettings JSON file as a preset named after the file
-                ColorSettings? raw = JsonSerializer.Deserialize<ColorSettings>(json, JsonOptions);
+                ColorSettings? raw = root.Deserialize<ColorSettings>(JsonOptions);
                 if (raw is not null)
                 {
                     imported.Add(new ColorPreset
@@ -197,6 +216,66 @@ public sealed class StorageService
         return SanitizeCustomPresets(imported);
     }
 
+    private static bool HasPropertyIgnoreCase(JsonElement obj, string propertyName)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, propertyName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasAnyColorSettingsProperty(JsonElement obj)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            foreach (string key in ColorSettingsKeys)
+            {
+                if (string.Equals(prop.Name, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static void WriteAllTextAtomic(string targetPath, string content)
+    {
+        string? directory = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        string tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(tempPath, content);
+            File.Move(tempPath, targetPath, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // Ignore cleanup error
+            }
+            throw;
+        }
+    }
+
     private static List<ColorPreset> SanitizeCustomPresets(IEnumerable<ColorPreset> presets)
     {
         var result = new List<ColorPreset>();
@@ -210,15 +289,26 @@ public sealed class StorageService
             }
 
             string cleanName = preset.Name.Trim();
-            if (!seenNames.Add(cleanName))
+            if (cleanName.Length > MaxPresetNameLength)
+            {
+                cleanName = cleanName[..MaxPresetNameLength].TrimEnd();
+            }
+
+            if (string.IsNullOrWhiteSpace(cleanName) || !seenNames.Add(cleanName))
             {
                 continue;
+            }
+
+            string cleanDesc = preset.Description?.Trim() ?? string.Empty;
+            if (cleanDesc.Length > MaxPresetDescriptionLength)
+            {
+                cleanDesc = cleanDesc[..MaxPresetDescriptionLength].TrimEnd();
             }
 
             result.Add(new ColorPreset
             {
                 Name = cleanName,
-                Description = preset.Description?.Trim() ?? string.Empty,
+                Description = cleanDesc,
                 IsBuiltIn = false,
                 Settings = (preset.Settings ?? ColorSettings.Neutral()).Clamped()
             });
