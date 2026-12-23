@@ -226,11 +226,11 @@ public sealed class AppRuleDialog : Form
 
         try
         {
-            NativeMethods.EnumWindowsProc callback = (IntPtr hwnd, IntPtr _) =>
+            NativeMethods.EnumWindowsProc callback = (IntPtr hwnd, IntPtr lParam) =>
             {
                 if (NativeMethods.IsWindowVisible(hwnd))
                 {
-                    _ = NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+                    NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
                     if (pid != 0 && pid != currentPid && seenPids.Add(pid))
                     {
                         string? exe = ForegroundAppService.GetProcessExeNameByPid(pid);

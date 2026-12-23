@@ -74,13 +74,6 @@ internal sealed class SliderRow
             ForeColor = ThemeColors.TextPrimary,
             Cursor = Cursors.Hand
         };
-        NameLabel.DoubleClick += (_, _) =>
-        {
-            if (Slider.Enabled)
-            {
-                _onReset();
-            }
-        };
 
         Slider = new TrackBar
         {
@@ -92,6 +85,14 @@ internal sealed class SliderRow
             TickFrequency = tickFrequency,
             TickStyle = TickStyle.None,
             BackColor = ThemeColors.BgCard
+        };
+
+        NameLabel.DoubleClick += (_, _) =>
+        {
+            if (Slider.Enabled)
+            {
+                _onReset();
+            }
         };
         Slider.ValueChanged += (s, e) =>
         {
