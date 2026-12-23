@@ -13,6 +13,8 @@ namespace LumaTray.UI;
 
 public sealed class MainForm : Form
 {
+    private const int DisplayApplyMinIntervalMs = 16;
+
     private static readonly HashSet<string> ReservedWindowsNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "CON", "PRN", "AUX", "NUL",
@@ -26,6 +28,7 @@ public sealed class MainForm : Form
     private readonly List<ColorPreset> _customPresets;
     private readonly AppConfig _config;
     private readonly Icon _appIcon;
+    private readonly ToolTip _toolTip;
 
     private readonly Font _fontRegular;
     private readonly Font _fontTitle;
@@ -35,7 +38,13 @@ public sealed class MainForm : Form
     private readonly Font _fontSmall;
 
     private readonly System.Windows.Forms.Timer _saveDebounceTimer;
+    private readonly System.Windows.Forms.Timer _applyDebounceTimer;
+    private readonly System.Windows.Forms.Timer _displayChangeDebounceTimer;
+    private readonly System.Windows.Forms.Timer _powerResumeTimer;
+    private readonly System.Windows.Forms.Timer _sessionUnlockTimer;
     private bool _hasPendingConfigSave;
+    private bool _hasPendingDisplayApply;
+    private long _lastDisplayApplyTick;
 
     private readonly NotifyIcon _trayIcon;
     private readonly ContextMenuStrip _trayMenu;
@@ -47,6 +56,7 @@ public sealed class MainForm : Form
     private readonly Button _toggleEffectButton;
     private readonly ComboBox _presetCombo;
     private readonly Label _presetDescriptionLabel;
+    private readonly Button _savePresetButton;
     private readonly Button _deletePresetButton;
 
     private readonly TrackBar _brightnessSlider;
@@ -66,6 +76,7 @@ public sealed class MainForm : Form
     private readonly CheckBox _startMinimizedCheck;
     private readonly Label _statusLabel;
 
+    private string? _editableCustomPresetName;
     private bool _allowVisible;
     private bool _isExiting;
     private bool _suppressUiEvents;
@@ -81,6 +92,7 @@ public sealed class MainForm : Form
         _customPresets = _storageService.LoadCustomPresets();
         _config = _storageService.LoadConfig();
         _appIcon = TrayIconHelper.LoadAppIcon();
+        _toolTip = new ToolTip();
 
         _fontRegular = new Font("Segoe UI", 9.5f, FontStyle.Regular);
         _fontTitle = new Font("Segoe UI", 13.5f, FontStyle.Bold);
@@ -91,6 +103,48 @@ public sealed class MainForm : Form
 
         _saveDebounceTimer = new System.Windows.Forms.Timer { Interval = 400 };
         _saveDebounceTimer.Tick += (_, _) => FlushPendingConfigSave();
+
+        _applyDebounceTimer = new System.Windows.Forms.Timer { Interval = DisplayApplyMinIntervalMs };
+        _applyDebounceTimer.Tick += (_, _) => FlushPendingDisplayApply();
+
+        _displayChangeDebounceTimer = new System.Windows.Forms.Timer { Interval = 350 };
+        _displayChangeDebounceTimer.Tick += (_, _) =>
+        {
+            _displayChangeDebounceTimer.Stop();
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            _displayService.OnDisplayTopologyChanged();
+            UpdateStatusAndTrayText();
+        };
+
+        _powerResumeTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+        _powerResumeTimer.Tick += (_, _) =>
+        {
+            _powerResumeTimer.Stop();
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            _displayService.ReapplyCurrentState(includeGamma: true);
+            UpdateStatusAndTrayText();
+        };
+
+        _sessionUnlockTimer = new System.Windows.Forms.Timer { Interval = 500 };
+        _sessionUnlockTimer.Tick += (_, _) =>
+        {
+            _sessionUnlockTimer.Stop();
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            _displayService.ReapplyCurrentState(includeGamma: false);
+            UpdateStatusAndTrayText();
+        };
 
         bool startHidden = startMinimizedArg || _config.StartMinimized;
         _allowVisible = !startHidden;
@@ -166,21 +220,24 @@ public sealed class MainForm : Form
             AutoEllipsis = true
         };
 
-        var savePresetBtn = CreateFlatButton("Save As...", new Point(14, 82), new Size(92, 26), ThemeColors.AccentBlue);
-        savePresetBtn.Click += (_, _) => SaveCurrentAsPreset();
+        _savePresetButton = CreateFlatButton("Save", new Point(14, 82), new Size(58, 26), ThemeColors.AccentMuted);
+        _savePresetButton.Click += (_, _) => SaveCurrentPreset();
 
-        _deletePresetButton = CreateFlatButton("Delete", new Point(112, 82), new Size(76, 26), ThemeColors.DangerRed);
+        var saveAsPresetBtn = CreateFlatButton("Save As...", new Point(78, 82), new Size(82, 26), ThemeColors.AccentBlue);
+        saveAsPresetBtn.Click += (_, _) => SaveCurrentAsPreset();
+
+        _deletePresetButton = CreateFlatButton("Delete", new Point(166, 82), new Size(66, 26), ThemeColors.DangerRed);
         _deletePresetButton.Click += (_, _) => DeleteSelectedCustomPreset();
 
-        var importBtn = CreateFlatButton("Import...", new Point(214, 82), new Size(86, 26), ThemeColors.BgInput);
+        var importBtn = CreateFlatButton("Import...", new Point(242, 82), new Size(73, 26), ThemeColors.BgInput);
         importBtn.Click += (_, _) => ImportPresets();
 
-        var exportBtn = CreateFlatButton("Export...", new Point(308, 82), new Size(86, 26), ThemeColors.BgInput);
+        var exportBtn = CreateFlatButton("Export...", new Point(321, 82), new Size(73, 26), ThemeColors.BgInput);
         exportBtn.Click += (_, _) => ExportPresets();
 
         presetsCard.Controls.AddRange([
             presetsHeader, _presetCombo, _presetDescriptionLabel,
-            savePresetBtn, _deletePresetButton, importBtn, exportBtn
+            _savePresetButton, saveAsPresetBtn, _deletePresetButton, importBtn, exportBtn
         ]);
 
         // Adjustments Card
@@ -369,12 +426,25 @@ public sealed class MainForm : Form
         _suppressUiEvents = true;
         _startWithWindowsCheck.Checked = StartupService.IsStartWithWindowsEnabled();
         _startMinimizedCheck.Checked = _config.StartMinimized;
+        LoadSettingsIntoSliders(_config.CurrentSettings);
+
+        ColorPreset? savedCustomTarget = FindCustomPreset(_config.ActivePresetName);
+        _editableCustomPresetName = savedCustomTarget?.Name;
+
         RefreshPresetLists(_config.ActivePresetName);
-        if (_presetCombo.SelectedIndex == -1)
+        if (_presetCombo.SelectedItem is PresetListItem startupItem &&
+            !startupItem.Preset.Settings.ValueEquals(_config.CurrentSettings))
+        {
+            _presetCombo.SelectedIndex = -1;
+            _config.ActivePresetName = null;
+            UpdatePresetSelectionMetadata();
+            UpdateTrayPresetCheckmarks();
+        }
+        else if (_presetCombo.SelectedIndex == -1)
         {
             _config.ActivePresetName = null;
         }
-        LoadSettingsIntoSliders(_config.CurrentSettings);
+
         UpdateToggleVisuals();
         _suppressUiEvents = false;
 
@@ -384,6 +454,7 @@ public sealed class MainForm : Form
         SystemEvents.SessionEnding += OnSessionEnding;
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        SystemEvents.SessionSwitch += OnSessionSwitch;
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -431,6 +502,7 @@ public sealed class MainForm : Form
             return;
         }
 
+        FlushPendingDisplayApply();
         FlushPendingConfigSave();
         base.OnFormClosing(e);
     }
@@ -442,9 +514,24 @@ public sealed class MainForm : Form
             SystemEvents.SessionEnding -= OnSessionEnding;
             SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
 
             _saveDebounceTimer.Stop();
             _saveDebounceTimer.Dispose();
+
+            _applyDebounceTimer.Stop();
+            _applyDebounceTimer.Dispose();
+
+            _displayChangeDebounceTimer.Stop();
+            _displayChangeDebounceTimer.Dispose();
+
+            _powerResumeTimer.Stop();
+            _powerResumeTimer.Dispose();
+
+            _sessionUnlockTimer.Stop();
+            _sessionUnlockTimer.Dispose();
+
+            _toolTip.Dispose();
 
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
@@ -488,42 +575,92 @@ public sealed class MainForm : Form
 
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
     {
-        void HandleDisplayChange()
-        {
-            _displayService.OnDisplayTopologyChanged();
-            UpdateStatusAndTrayText();
-        }
-
-        if (IsHandleCreated && InvokeRequired)
-        {
-            BeginInvoke(HandleDisplayChange);
-        }
-        else
-        {
-            HandleDisplayChange();
-        }
-    }
-
-    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
-    {
-        if (e.Mode != PowerModes.Resume)
+        if (IsDisposed || Disposing)
         {
             return;
         }
 
-        void HandleResume()
+        void ScheduleDisplayChange()
         {
-            _displayService.ReapplyCurrentState();
-            UpdateStatusAndTrayText();
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            _displayChangeDebounceTimer.Stop();
+            _displayChangeDebounceTimer.Start();
         }
 
-        if (IsHandleCreated && InvokeRequired)
+        SafeInvokeOnUiThread(ScheduleDisplayChange);
+    }
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode != PowerModes.Resume || IsDisposed || Disposing)
         {
-            BeginInvoke(HandleResume);
+            return;
         }
-        else
+
+        void ScheduleResume()
         {
-            HandleResume();
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            _powerResumeTimer.Stop();
+            _powerResumeTimer.Start();
+        }
+
+        SafeInvokeOnUiThread(ScheduleResume);
+    }
+
+    private void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason != SessionSwitchReason.SessionUnlock || IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        void ScheduleUnlockReapply()
+        {
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            _sessionUnlockTimer.Stop();
+            _sessionUnlockTimer.Start();
+        }
+
+        SafeInvokeOnUiThread(ScheduleUnlockReapply);
+    }
+
+    private void SafeInvokeOnUiThread(Action action)
+    {
+        if (IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        try
+        {
+            if (IsHandleCreated && InvokeRequired)
+            {
+                BeginInvoke(action);
+            }
+            else if (!InvokeRequired)
+            {
+                action();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Form closed while system event was in flight
+        }
+        catch (InvalidOperationException)
+        {
+            // Handle not ready or already destroyed
         }
     }
 
@@ -540,6 +677,7 @@ public sealed class MainForm : Form
 
     private void HideToTray()
     {
+        FlushPendingDisplayApply();
         FlushPendingConfigSave();
         Hide();
         ShowInTaskbar = false;
@@ -559,8 +697,36 @@ public sealed class MainForm : Form
     private void ExitApplication()
     {
         _isExiting = true;
+        FlushPendingDisplayApply();
         FlushPendingConfigSave(forceSave: true);
         Close();
+    }
+
+    private void ScheduleDisplayApply()
+    {
+        long now = Environment.TickCount64;
+        if (!_applyDebounceTimer.Enabled && (now - _lastDisplayApplyTick) >= DisplayApplyMinIntervalMs)
+        {
+            FlushPendingDisplayApply(forceNow: true);
+            return;
+        }
+
+        _hasPendingDisplayApply = true;
+        if (!_applyDebounceTimer.Enabled)
+        {
+            _applyDebounceTimer.Start();
+        }
+    }
+
+    private void FlushPendingDisplayApply(bool forceNow = false)
+    {
+        _applyDebounceTimer.Stop();
+        if (forceNow || _hasPendingDisplayApply)
+        {
+            _hasPendingDisplayApply = false;
+            _lastDisplayApplyTick = Environment.TickCount64;
+            ApplyCurrentSettings();
+        }
     }
 
     private void ScheduleConfigSave()
@@ -582,51 +748,70 @@ public sealed class MainForm : Form
 
     private IEnumerable<ColorPreset> GetAllPresets() => _builtInPresets.Concat(_customPresets);
 
+    private ColorPreset? FindCustomPreset(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return null;
+        }
+
+        return _customPresets.FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+    }
+
     private void RefreshPresetLists(string? selectName)
     {
         bool prevSuppress = _suppressUiEvents;
         _suppressUiEvents = true;
 
-        _presetCombo.Items.Clear();
-
-        // Dispose old dynamic menu items before clearing
-        foreach (ToolStripItem oldItem in _trayPresetsMenu.DropDownItems.Cast<ToolStripItem>().ToArray())
+        _presetCombo.BeginUpdate();
+        try
         {
-            oldItem.Dispose();
-        }
-        _trayPresetsMenu.DropDownItems.Clear();
+            _presetCombo.Items.Clear();
 
-        foreach (ColorPreset preset in _builtInPresets)
-        {
-            _presetCombo.Items.Add(new PresetListItem(preset));
-            AddTrayPresetItem(preset);
-        }
+            // Dispose old dynamic menu items before clearing
+            foreach (ToolStripItem oldItem in _trayPresetsMenu.DropDownItems.Cast<ToolStripItem>().ToArray())
+            {
+                oldItem.Dispose();
+            }
+            _trayPresetsMenu.DropDownItems.Clear();
 
-        if (_customPresets.Count > 0)
-        {
-            _trayPresetsMenu.DropDownItems.Add(new ToolStripSeparator());
-            foreach (ColorPreset preset in _customPresets)
+            foreach (ColorPreset preset in _builtInPresets)
             {
                 _presetCombo.Items.Add(new PresetListItem(preset));
                 AddTrayPresetItem(preset);
             }
-        }
 
-        int selectedIndex = -1;
-        if (!string.IsNullOrWhiteSpace(selectName))
-        {
-            for (int i = 0; i < _presetCombo.Items.Count; i++)
+            if (_customPresets.Count > 0)
             {
-                if (_presetCombo.Items[i] is PresetListItem item &&
-                    string.Equals(item.Preset.Name, selectName, StringComparison.OrdinalIgnoreCase))
+                _trayPresetsMenu.DropDownItems.Add(new ToolStripSeparator());
+                foreach (ColorPreset preset in _customPresets)
                 {
-                    selectedIndex = i;
-                    break;
+                    _presetCombo.Items.Add(new PresetListItem(preset));
+                    AddTrayPresetItem(preset);
                 }
             }
+
+            int selectedIndex = -1;
+            if (!string.IsNullOrWhiteSpace(selectName))
+            {
+                for (int i = 0; i < _presetCombo.Items.Count; i++)
+                {
+                    if (_presetCombo.Items[i] is PresetListItem item &&
+                        string.Equals(item.Preset.Name, selectName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            _presetCombo.SelectedIndex = selectedIndex;
+        }
+        finally
+        {
+            _presetCombo.EndUpdate();
         }
 
-        _presetCombo.SelectedIndex = selectedIndex;
         UpdatePresetSelectionMetadata();
         UpdateTrayPresetCheckmarks();
 
@@ -652,7 +837,11 @@ public sealed class MainForm : Form
         {
             if (item is ToolStripMenuItem menuItem && menuItem.Tag is string name)
             {
-                menuItem.Checked = string.Equals(name, _config.ActivePresetName, StringComparison.OrdinalIgnoreCase);
+                bool shouldCheck = string.Equals(name, _config.ActivePresetName, StringComparison.OrdinalIgnoreCase);
+                if (menuItem.Checked != shouldCheck)
+                {
+                    menuItem.Checked = shouldCheck;
+                }
             }
         }
     }
@@ -670,13 +859,17 @@ public sealed class MainForm : Form
         _config.ActivePresetName = preset.Name;
         _config.CurrentSettings = preset.Settings.Clamped();
         _config.EffectEnabled = true;
+        _editableCustomPresetName = preset.IsBuiltIn ? null : preset.Name;
 
         for (int i = 0; i < _presetCombo.Items.Count; i++)
         {
             if (_presetCombo.Items[i] is PresetListItem item &&
                 string.Equals(item.Preset.Name, preset.Name, StringComparison.OrdinalIgnoreCase))
             {
-                _presetCombo.SelectedIndex = i;
+                if (_presetCombo.SelectedIndex != i)
+                {
+                    _presetCombo.SelectedIndex = i;
+                }
                 break;
             }
         }
@@ -687,7 +880,7 @@ public sealed class MainForm : Form
         UpdateTrayPresetCheckmarks();
         _suppressUiEvents = false;
 
-        ApplyCurrentSettings();
+        FlushPendingDisplayApply(forceNow: true);
         FlushPendingConfigSave(forceSave: true);
     }
 
@@ -706,30 +899,124 @@ public sealed class MainForm : Form
 
     private void UpdatePresetSelectionMetadata()
     {
+        ColorPreset? editableTarget = FindCustomPreset(_editableCustomPresetName);
+        string descriptionText;
+        bool canDelete;
+
         if (_presetCombo.SelectedItem is PresetListItem selected)
         {
-            _presetDescriptionLabel.Text = string.IsNullOrWhiteSpace(selected.Preset.Description)
+            descriptionText = string.IsNullOrWhiteSpace(selected.Preset.Description)
                 ? (selected.Preset.IsBuiltIn ? "Built-in preset" : "Custom preset")
                 : selected.Preset.Description;
-            _deletePresetButton.Enabled = !selected.Preset.IsBuiltIn;
-            _deletePresetButton.BackColor = selected.Preset.IsBuiltIn ? ThemeColors.AccentMuted : ThemeColors.DangerRed;
+            canDelete = !selected.Preset.IsBuiltIn;
+        }
+        else if (editableTarget is not null)
+        {
+            descriptionText = $"Unsaved changes to \"{editableTarget.Name}\" — click 'Save' to update.";
+            canDelete = false;
         }
         else
         {
-            _presetDescriptionLabel.Text = "Custom unsaved adjustment — click 'Save As...' to store it.";
-            _deletePresetButton.Enabled = false;
-            _deletePresetButton.BackColor = ThemeColors.AccentMuted;
+            descriptionText = "Custom unsaved adjustment — click 'Save As...' to store it.";
+            canDelete = false;
         }
+
+        if (_presetDescriptionLabel.Text != descriptionText)
+        {
+            _presetDescriptionLabel.Text = descriptionText;
+        }
+
+        if (_deletePresetButton.Enabled != canDelete)
+        {
+            _deletePresetButton.Enabled = canDelete;
+        }
+        Color deleteColor = canDelete ? ThemeColors.DangerRed : ThemeColors.AccentMuted;
+        if (_deletePresetButton.BackColor != deleteColor)
+        {
+            _deletePresetButton.BackColor = deleteColor;
+        }
+
+        bool isBuiltInSelected = _presetCombo.SelectedItem is PresetListItem sel && sel.Preset.IsBuiltIn;
+        bool canQuickSave = !isBuiltInSelected &&
+                            editableTarget is not null &&
+                            !editableTarget.Settings.ValueEquals(_config.CurrentSettings);
+
+        if (_savePresetButton.Enabled != canQuickSave)
+        {
+            _savePresetButton.Enabled = canQuickSave;
+        }
+        Color saveColor = canQuickSave ? ThemeColors.AccentGreen : ThemeColors.AccentMuted;
+        if (_savePresetButton.BackColor != saveColor)
+        {
+            _savePresetButton.BackColor = saveColor;
+        }
+
+        string saveTip = canQuickSave && editableTarget is not null
+            ? $"Save changes to \"{editableTarget.Name}\""
+            : (editableTarget is not null && !isBuiltInSelected
+                ? $"No unsaved changes to \"{editableTarget.Name}\""
+                : "Select a custom preset and adjust sliders to enable quick Save");
+        if (_toolTip.GetToolTip(_savePresetButton) != saveTip)
+        {
+            _toolTip.SetToolTip(_savePresetButton, saveTip);
+        }
+    }
+
+    private void SaveCurrentPreset()
+    {
+        FlushPendingDisplayApply();
+
+        ColorPreset? target = FindCustomPreset(_editableCustomPresetName);
+        if (target is null)
+        {
+            return;
+        }
+
+        ColorSettings updatedSettings = ReadSettingsFromSliders();
+        List<ColorPreset> backup = _customPresets.Select(p => p.Clone()).ToList();
+
+        target.Settings = updatedSettings;
+
+        try
+        {
+            _storageService.SaveCustomPresets(_customPresets);
+        }
+        catch (Exception ex)
+        {
+            _customPresets.Clear();
+            _customPresets.AddRange(backup);
+            MessageBox.Show(
+                this,
+                $"Failed to save preset \"{target.Name}\":\n{ex.Message}",
+                "Save Error",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+            return;
+        }
+
+        _config.CurrentSettings = updatedSettings;
+        _config.ActivePresetName = target.Name;
+        _editableCustomPresetName = target.Name;
+        FlushPendingConfigSave(forceSave: true);
+        RefreshPresetLists(target.Name);
+        UpdateStatusAndTrayText($"Saved changes to \"{target.Name}\"");
     }
 
     private void SaveCurrentAsPreset()
     {
+        FlushPendingDisplayApply();
+
         string initialName = string.Empty;
         string initialDesc = string.Empty;
         if (_presetCombo.SelectedItem is PresetListItem selected && !selected.Preset.IsBuiltIn)
         {
             initialName = selected.Preset.Name;
             initialDesc = selected.Preset.Description;
+        }
+        else if (FindCustomPreset(_editableCustomPresetName) is ColorPreset editableTarget)
+        {
+            initialName = editableTarget.Name;
+            initialDesc = editableTarget.Description;
         }
 
         using var dialog = new PresetNameDialog(initialName, initialDesc);
@@ -802,9 +1089,10 @@ public sealed class MainForm : Form
         }
 
         _config.ActivePresetName = name;
+        _editableCustomPresetName = name;
         FlushPendingConfigSave(forceSave: true);
         RefreshPresetLists(name);
-        UpdateStatusAndTrayText();
+        UpdateStatusAndTrayText($"Saved preset \"{name}\"");
     }
 
     private void DeleteSelectedCustomPreset()
@@ -847,6 +1135,7 @@ public sealed class MainForm : Form
         }
 
         _config.ActivePresetName = null;
+        _editableCustomPresetName = null;
         FlushPendingConfigSave(forceSave: true);
         RefreshPresetLists(null);
         UpdateStatusAndTrayText();
@@ -866,6 +1155,7 @@ public sealed class MainForm : Form
             return;
         }
 
+        List<ColorPreset> backup = _customPresets.Select(p => p.Clone()).ToList();
         try
         {
             List<ColorPreset> imported = _storageService.ImportPresetsFromFile(dialog.FileName);
@@ -997,6 +1287,9 @@ public sealed class MainForm : Form
         }
         catch (Exception ex)
         {
+            _customPresets.Clear();
+            _customPresets.AddRange(backup);
+            RefreshPresetLists(_config.ActivePresetName);
             MessageBox.Show(
                 this,
                 $"Failed to import presets:\n{ex.Message}",
@@ -1080,11 +1373,11 @@ public sealed class MainForm : Form
     {
         string name = !string.IsNullOrWhiteSpace(_config.ActivePresetName)
             ? _config.ActivePresetName
-            : "Custom Preset";
+            : (!string.IsNullOrWhiteSpace(_editableCustomPresetName) ? _editableCustomPresetName : "Custom Preset");
 
         string desc = _presetCombo.SelectedItem is PresetListItem item
             ? item.Preset.Description
-            : "Exported from LumaTray";
+            : (FindCustomPreset(_editableCustomPresetName)?.Description ?? "Exported from LumaTray");
 
         return new ColorPreset
         {
@@ -1117,15 +1410,27 @@ public sealed class MainForm : Form
     {
         _config.EffectEnabled = !_config.EffectEnabled;
         UpdateToggleVisuals();
-        ApplyCurrentSettings();
+        FlushPendingDisplayApply(forceNow: true);
         FlushPendingConfigSave(forceSave: true);
     }
 
     private void UpdateToggleVisuals()
     {
-        _toggleEffectButton.Text = _config.EffectEnabled ? "Effect: ON" : "Effect: OFF";
-        _toggleEffectButton.BackColor = _config.EffectEnabled ? ThemeColors.AccentGreen : ThemeColors.AccentMuted;
-        _trayToggleEffectItem.Checked = _config.EffectEnabled;
+        string text = _config.EffectEnabled ? "Effect: ON" : "Effect: OFF";
+        Color backColor = _config.EffectEnabled ? ThemeColors.AccentGreen : ThemeColors.AccentMuted;
+
+        if (_toggleEffectButton.Text != text)
+        {
+            _toggleEffectButton.Text = text;
+        }
+        if (_toggleEffectButton.BackColor != backColor)
+        {
+            _toggleEffectButton.BackColor = backColor;
+        }
+        if (_trayToggleEffectItem.Checked != _config.EffectEnabled)
+        {
+            _trayToggleEffectItem.Checked = _config.EffectEnabled;
+        }
     }
 
     private void ResetAllToNeutral()
@@ -1172,10 +1477,18 @@ public sealed class MainForm : Form
         ColorPreset? matching = GetAllPresets().FirstOrDefault(p => p.Settings.ValueEquals(_config.CurrentSettings));
         _config.ActivePresetName = matching?.Name;
 
+        if (matching is not null)
+        {
+            _editableCustomPresetName = matching.IsBuiltIn ? null : matching.Name;
+        }
+
         _suppressUiEvents = true;
         if (matching is null)
         {
-            _presetCombo.SelectedIndex = -1;
+            if (_presetCombo.SelectedIndex != -1)
+            {
+                _presetCombo.SelectedIndex = -1;
+            }
         }
         else
         {
@@ -1184,7 +1497,10 @@ public sealed class MainForm : Form
                 if (_presetCombo.Items[i] is PresetListItem item &&
                     string.Equals(item.Preset.Name, matching.Name, StringComparison.OrdinalIgnoreCase))
                 {
-                    _presetCombo.SelectedIndex = i;
+                    if (_presetCombo.SelectedIndex != i)
+                    {
+                        _presetCombo.SelectedIndex = i;
+                    }
                     break;
                 }
             }
@@ -1194,7 +1510,7 @@ public sealed class MainForm : Form
         UpdateTrayPresetCheckmarks();
         _suppressUiEvents = false;
 
-        ApplyCurrentSettings();
+        ScheduleDisplayApply();
         ScheduleConfigSave();
     }
 
@@ -1223,13 +1539,42 @@ public sealed class MainForm : Form
     private void UpdateSliderValueLabels()
     {
         int b = _brightnessSlider.Value;
-        _brightnessValue.Text = b > 0 ? $"+{b}%" : $"{b}%";
-        _contrastValue.Text = $"{_contrastSlider.Value}%";
-        _saturationValue.Text = $"{_saturationSlider.Value}%";
+        string brightnessText = b > 0 ? $"+{b}%" : $"{b}%";
+        if (_brightnessValue.Text != brightnessText)
+        {
+            _brightnessValue.Text = brightnessText;
+        }
+
+        string contrastText = $"{_contrastSlider.Value}%";
+        if (_contrastValue.Text != contrastText)
+        {
+            _contrastValue.Text = contrastText;
+        }
+
+        string saturationText = $"{_saturationSlider.Value}%";
+        if (_saturationValue.Text != saturationText)
+        {
+            _saturationValue.Text = saturationText;
+        }
+
         int h = _hueSlider.Value;
-        _hueValue.Text = h > 0 ? $"+{h}°" : $"{h}°";
-        _gammaValue.Text = $"{_gammaSlider.Value / 100.0:0.00}";
-        _tempValue.Text = $"{_tempSlider.Value}K";
+        string hueText = h > 0 ? $"+{h}°" : $"{h}°";
+        if (_hueValue.Text != hueText)
+        {
+            _hueValue.Text = hueText;
+        }
+
+        string gammaText = $"{_gammaSlider.Value / 100.0:0.00}";
+        if (_gammaValue.Text != gammaText)
+        {
+            _gammaValue.Text = gammaText;
+        }
+
+        string tempText = $"{_tempSlider.Value}K";
+        if (_tempValue.Text != tempText)
+        {
+            _tempValue.Text = tempText;
+        }
     }
 
     private void ApplyCurrentSettings()
@@ -1238,15 +1583,31 @@ public sealed class MainForm : Form
         UpdateStatusAndTrayText();
     }
 
-    private void UpdateStatusAndTrayText()
+    private void UpdateStatusAndTrayText(string? statusOverride = null)
     {
-        string activeLabel = _config.ActivePresetName ?? "Custom";
-        _statusLabel.Text = $"{_displayService.LastStatusNote}  •  Profile: {activeLabel}\nPortable data: {_storageService.DataDirectory}";
+        string activeLabel = _config.ActivePresetName
+            ?? (!string.IsNullOrWhiteSpace(_editableCustomPresetName)
+                ? $"{_editableCustomPresetName}*"
+                : "Custom");
+
+        string statusLead = string.IsNullOrWhiteSpace(statusOverride)
+            ? _displayService.LastStatusNote
+            : statusOverride;
+
+        string statusText = $"{statusLead}  •  Profile: {activeLabel}\nPortable data: {_storageService.DataDirectory}";
+        if (_statusLabel.Text != statusText)
+        {
+            _statusLabel.Text = statusText;
+        }
 
         string trayTip = _config.EffectEnabled
             ? $"LumaTray — {activeLabel}"
             : "LumaTray — Bypassed";
-        _trayIcon.Text = trayTip.Length > 63 ? trayTip[..63] : trayTip;
+        string trimmedTip = trayTip.Length > 63 ? trayTip[..63] : trayTip;
+        if (_trayIcon.Text != trimmedTip)
+        {
+            _trayIcon.Text = trimmedTip;
+        }
     }
 
     private void OnStartWithWindowsChanged(object? sender, EventArgs e)
@@ -1350,7 +1711,7 @@ public sealed class MainForm : Form
         return (slider, valueLabel);
     }
 
-    private static Panel CreateCardPanel(Point location, Size size) => new()
+    private static Panel CreateCardPanel(Point location, Size size) => new BufferedPanel
     {
         Location = location,
         Size = size,
@@ -1371,6 +1732,14 @@ public sealed class MainForm : Form
         };
         btn.FlatAppearance.BorderSize = 0;
         return btn;
+    }
+
+    private sealed class BufferedPanel : Panel
+    {
+        public BufferedPanel()
+        {
+            DoubleBuffered = true;
+        }
     }
 
     private enum SliderKind

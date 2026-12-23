@@ -27,6 +27,24 @@ public static class ColorMatrixMath
         return m;
     }
 
+    public static bool AreMatricesNearlyEqual(float[]? a, float[]? b, float epsilon = 1e-4f)
+    {
+        if (a is not { Length: 25 } || b is not { Length: 25 })
+        {
+            return false;
+        }
+
+        for (int i = 0; i < 25; i++)
+        {
+            if (MathF.Abs(a[i] - b[i]) > epsilon)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>
     /// Builds a composed 5x5 row-major matrix:
     /// ColorTemperature -> Hue -> Saturation -> Contrast -> Brightness.

@@ -73,6 +73,10 @@ internal static class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool MagSetFullscreenColorEffect([In] ref MagColorEffect pEffect);
 
+    [DllImport("Magnification.dll", CallingConvention = CallingConvention.StdCall, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool MagGetFullscreenColorEffect(ref MagColorEffect pEffect);
+
     [DllImport("gdi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern IntPtr CreateDC(string lpszDriver, string lpszDevice, string? lpszOutput, IntPtr lpInitData);
 

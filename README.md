@@ -18,8 +18,8 @@ A lightweight, unintrusive, local-only, portable Windows 11 desktop app for real
   - **Visibility** — Boosted contrast and gamma lift for dark scenes and bright rooms.
   - **Vibrant Color** — Punchy, vivid saturation for media without clipping highlights.
   - **Neutral (Default)** — Unmodified native display output.
-- **Custom Presets (Create, Save, Import, Export)**
-  - Save any slider configuration as a named custom preset.
+- **Custom Presets (Create, Save, Save As, Import, Export)**
+  - Use **Save As...** to save any slider configuration as a named custom preset, and **Save** to update the currently edited custom preset in place with one click.
   - Export a single preset or your entire custom preset pack as a portable `.json` file, and import `.json` preset files on any PC.
 - **System Tray First**
   - Left-click the tray icon to toggle the compact flyout panel; right-click for instant preset switching, effect bypass, neutral reset, startup toggles, and exit.
@@ -53,5 +53,5 @@ Run `publish\LumaTray.exe`.
 ## How It Works Under the Hood
 
 - **Brightness, Contrast, Saturation, Hue, and Color Temperature** are composed into a 5×5 `MAGCOLOREFFECT` matrix applied in real time by the Windows Desktop Window Manager via `Magnification.dll` (`MagSetFullscreenColorEffect`).
-- **Gamma** is applied across all connected monitors via hardware LUTs using `gdi32.dll` (`SetDeviceGammaRamp`), capturing each monitor's baseline ramp on startup and restoring it on reset, bypass, exit, or Windows sign-out.
+- **Gamma** is applied across all connected monitors via hardware LUTs using `gdi32.dll` (`SetDeviceGammaRamp`) only when Gamma differs from `1.00`, capturing each monitor's baseline ramp lazily right before modification and restoring it cleanly on reset, bypass, exit, or Windows sign-out to stay friendly with Windows 11 Night Light and ICC color profiles.
 - *Note:* If Windows HDR or Auto Color Management (ACM) is active on a monitor, Windows may lock legacy GDI gamma ramps while still allowing the 5×5 color matrix adjustments. LumaTray handles this gracefully and reports the active status in its footer.
