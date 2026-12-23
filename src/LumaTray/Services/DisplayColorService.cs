@@ -11,13 +11,16 @@ public sealed class DisplayColorService : IDisposable
     private readonly Dictionary<string, NativeMethods.GammaRamp> _originalGammaRamps = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _modifiedGammaDevices = new(StringComparer.OrdinalIgnoreCase);
     private List<string> _cachedDisplayDevices = [];
+    private List<DisplayInfo> _cachedDisplays = [];
     private NativeMethods.GammaRamp? _fallbackPrimaryRamp;
     private bool _magnificationInitialized;
     private bool _disposed;
 
     private bool _hasApplied;
     private bool _lastAppliedEnabled;
+    private bool _lastAppliedPerDisplayMode;
     private ColorSettings _lastAppliedSettings = ColorSettings.Neutral();
+    private Dictionary<string, ColorSettings> _lastAppliedPerDisplay = new(StringComparer.OrdinalIgnoreCase);
     private bool _lastMatrixOk = true;
     private bool _lastGammaOk = true;
     private bool _hasActiveMatrixEffect;
@@ -40,6 +43,24 @@ public sealed class DisplayColorService : IDisposable
 
     public string LastStatusNote => _lastStatusNote;
 
+    public IReadOnlyList<DisplayInfo> GetActiveDisplays(bool refresh = false)
+    {
+        lock (_syncLock)
+        {
+            if (refresh || _cachedDisplays.Count == 0)
+            {
+                _cachedDisplays = EnumerateDisplayInfos();
+                _cachedDisplayDevices = [];
+                foreach (DisplayInfo d in _cachedDisplays)
+                {
+                    _cachedDisplayDevices.Add(d.DeviceName);
+                }
+            }
+
+            return _cachedDisplays.ToArray();
+        }
+    }
+
     public void Initialize()
     {
         lock (_syncLock)
@@ -50,9 +71,13 @@ public sealed class DisplayColorService : IDisposable
             }
 
             _magnificationInitialized = NativeMethods.MagInitialize();
-            _cachedDisplayDevices = EnumerateActiveDisplayDevices();
-            // Do not capture or touch GDI gamma ramps on startup until non-neutral gamma is actually requested.
-            // This avoids capturing a stale ramp or fighting Windows 11 Night Light / ACM / ICC profiles.
+            _cachedDisplays = EnumerateDisplayInfos();
+            _cachedDisplayDevices = [];
+            foreach (DisplayInfo d in _cachedDisplays)
+            {
+                _cachedDisplayDevices.Add(d.DeviceName);
+            }
+
             _lastStatusNote = _magnificationInitialized
                 ? "Hardware color matrix & gamma ready"
                 : "Magnification API unavailable; gamma-only fallback active";
@@ -69,6 +94,8 @@ public sealed class DisplayColorService : IDisposable
             }
 
             ColorSettings clamped = settings.Clamped();
+            bool switchedMode = _lastAppliedPerDisplayMode;
+            _lastAppliedPerDisplayMode = false;
 
             if (!enabled)
             {
@@ -89,8 +116,8 @@ public sealed class DisplayColorService : IDisposable
             bool matrixNeutral = clamped.IsMatrixNeutral();
             bool gammaNeutral = IsGammaNeutral(clamped.Gamma);
 
-            bool needMatrixUpdate = forceReapply || !_hasApplied || !_lastAppliedEnabled || !_lastAppliedSettings.MatrixEquals(clamped);
-            bool needGammaUpdate = forceReapply || !_hasApplied || !_lastAppliedEnabled || !_lastAppliedSettings.GammaEquals(clamped);
+            bool needMatrixUpdate = forceReapply || switchedMode || !_hasApplied || !_lastAppliedEnabled || !_lastAppliedSettings.MatrixEquals(clamped);
+            bool needGammaUpdate = forceReapply || switchedMode || !_hasApplied || !_lastAppliedEnabled || !_lastAppliedSettings.GammaEquals(clamped);
 
             bool matrixOk = _lastMatrixOk;
             if (_magnificationInitialized)
@@ -162,6 +189,150 @@ public sealed class DisplayColorService : IDisposable
         }
     }
 
+    /// <summary>
+    /// Applies independent per-monitor settings via each monitor's dedicated 256-entry hardware LUT
+    /// (Gamma, Color Temp, Tint, RGB Gain, Contrast, Black Level, Brightness), clearing any desktop-wide
+    /// fullscreen Magnification matrix so monitors do not interfere with each other.
+    /// </summary>
+    public void ApplyPerDisplay(IReadOnlyDictionary<string, ColorSettings> perDisplaySettings, bool enabled, bool forceReapply = false)
+    {
+        lock (_syncLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _lastAppliedPerDisplayMode = true;
+            _lastAppliedPerDisplay = new Dictionary<string, ColorSettings>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, ColorSettings> kvp in perDisplaySettings)
+            {
+                _lastAppliedPerDisplay[kvp.Key] = kvp.Value.Clamped();
+            }
+
+            if (!enabled)
+            {
+                if (_hasActiveMatrixEffect || _hasModifiedGamma || (forceReapply && _lastAppliedEnabled))
+                {
+                    ResetToSystemDefaultsLocked();
+                }
+
+                _hasApplied = true;
+                _lastAppliedEnabled = false;
+                _lastMatrixOk = _magnificationInitialized;
+                _lastGammaOk = true;
+                _lastStatusNote = "Effect bypassed (native display)";
+                return;
+            }
+
+            // Clear desktop-wide Magnification matrix so each display can be tuned independently
+            if (_magnificationInitialized && _hasActiveMatrixEffect)
+            {
+                var identity = new NativeMethods.MagColorEffect { Transform = ColorMatrixMath.BuildIdentityMatrix() };
+                if (NativeMethods.MagSetFullscreenColorEffect(ref identity))
+                {
+                    _hasActiveMatrixEffect = false;
+                    _lastAppliedMatrix = null;
+                }
+            }
+
+            if (_cachedDisplayDevices.Count == 0)
+            {
+                _cachedDisplays = EnumerateDisplayInfos();
+                _cachedDisplayDevices = [];
+                foreach (DisplayInfo d in _cachedDisplays)
+                {
+                    _cachedDisplayDevices.Add(d.DeviceName);
+                }
+            }
+
+            bool anyNonNeutral = false;
+            foreach (string deviceName in _cachedDisplayDevices)
+            {
+                if (_lastAppliedPerDisplay.TryGetValue(deviceName, out ColorSettings? s) && !s.IsLutNeutral())
+                {
+                    anyNonNeutral = true;
+                    break;
+                }
+            }
+
+            if (!anyNonNeutral)
+            {
+                if (_hasModifiedGamma)
+                {
+                    RestoreOriginalGammaRampsLocked();
+                }
+
+                _hasApplied = true;
+                _lastAppliedEnabled = true;
+                _lastMatrixOk = true;
+                _lastGammaOk = true;
+                _lastStatusNote = "Per-display mode (neutral output)";
+                return;
+            }
+
+            if (!_hasModifiedGamma)
+            {
+                CaptureOriginalGammaRampsLocked(_cachedDisplayDevices, clearExisting: true);
+            }
+            else
+            {
+                CaptureOriginalGammaRampsLocked(_cachedDisplayDevices, clearExisting: false);
+            }
+
+            bool anyApplied = false;
+            foreach (string deviceName in _cachedDisplayDevices)
+            {
+                ColorSettings devSettings = _lastAppliedPerDisplay.TryGetValue(deviceName, out ColorSettings? found)
+                    ? found
+                    : ColorSettings.Neutral();
+
+                IntPtr hdc = NativeMethods.CreateDC("DISPLAY", deviceName, null, IntPtr.Zero);
+                if (hdc == IntPtr.Zero)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    NativeMethods.GammaRamp? baseline = _originalGammaRamps.TryGetValue(deviceName, out var saved)
+                        ? saved
+                        : null;
+
+                    NativeMethods.GammaRamp ramp = devSettings.IsLutNeutral() && baseline.HasValue
+                        ? baseline.Value.Clone()
+                        : ColorMatrixMath.BuildPerMonitorLutRamp(devSettings, baseline);
+
+                    if (NativeMethods.SetDeviceGammaRamp(hdc, ref ramp))
+                    {
+                        anyApplied = true;
+                        if (!devSettings.IsLutNeutral())
+                        {
+                            _modifiedGammaDevices.Add(deviceName);
+                        }
+                    }
+                }
+                finally
+                {
+                    NativeMethods.DeleteDC(hdc);
+                }
+            }
+
+            if (anyApplied)
+            {
+                _hasModifiedGamma = true;
+            }
+
+            _hasApplied = true;
+            _lastAppliedEnabled = true;
+            _lastMatrixOk = true;
+            _lastGammaOk = anyApplied;
+            _lastStatusNote = anyApplied
+                ? "Per-display hardware LUT active"
+                : "Per-display LUT blocked by display driver/HDR";
+        }
+    }
+
     public void OnDisplayTopologyChanged()
     {
         lock (_syncLock)
@@ -171,11 +342,17 @@ public sealed class DisplayColorService : IDisposable
                 return;
             }
 
-            List<string> newDevices = EnumerateActiveDisplayDevices();
+            List<DisplayInfo> newInfos = EnumerateDisplayInfos();
+            var newDevices = new List<string>(newInfos.Count);
+            foreach (DisplayInfo d in newInfos)
+            {
+                newDevices.Add(d.DeviceName);
+            }
+
             bool topologyChanged = !AreDeviceListsEqual(_cachedDisplayDevices, newDevices);
+            _cachedDisplays = newInfos;
             _cachedDisplayDevices = newDevices;
 
-            // Prune disconnected monitors from saved gamma state
             var activeSet = new HashSet<string>(newDevices, StringComparer.OrdinalIgnoreCase);
             PruneDisconnectedDevicesLocked(activeSet);
 
@@ -184,17 +361,22 @@ public sealed class DisplayColorService : IDisposable
                 return;
             }
 
-            // When topology did not actually change (e.g., Windows 11 Night Light toggling on/off,
-            // color profile changes, or mode transitions), DO NOT overwrite the GDI gamma LUT with
-            // a stale baseline ramp, as that directly fights Night Light and causes flickering.
             if (!topologyChanged)
             {
-                VerifyAndRestoreMatrixIfLostLocked();
+                if (!_lastAppliedPerDisplayMode)
+                {
+                    VerifyAndRestoreMatrixIfLostLocked();
+                }
                 return;
             }
 
-            // Genuine monitor plug/unplug: capture baseline for newly attached displays (only if gamma is active)
-            // and reapply active effects.
+            if (_lastAppliedPerDisplayMode)
+            {
+                CaptureOriginalGammaRampsLocked(_cachedDisplayDevices, clearExisting: false);
+                ApplyPerDisplay(_lastAppliedPerDisplay, _lastAppliedEnabled, forceReapply: true);
+                return;
+            }
+
             if (!IsGammaNeutral(_lastAppliedSettings.Gamma))
             {
                 CaptureOriginalGammaRampsLocked(_cachedDisplayDevices, clearExisting: false);
@@ -213,13 +395,21 @@ public sealed class DisplayColorService : IDisposable
                 return;
             }
 
+            if (_lastAppliedPerDisplayMode)
+            {
+                if (includeGamma)
+                {
+                    ApplyPerDisplay(_lastAppliedPerDisplay, _lastAppliedEnabled, forceReapply: true);
+                }
+                return;
+            }
+
             if (!includeGamma)
             {
                 VerifyAndRestoreMatrixIfLostLocked();
                 return;
             }
 
-            // Only force gamma reapply if gamma is actually non-neutral
             if (IsGammaNeutral(_lastAppliedSettings.Gamma))
             {
                 VerifyAndRestoreMatrixIfLostLocked();
@@ -389,11 +579,14 @@ public sealed class DisplayColorService : IDisposable
 
         if (_cachedDisplayDevices.Count == 0)
         {
-            _cachedDisplayDevices = EnumerateActiveDisplayDevices();
+            _cachedDisplays = EnumerateDisplayInfos();
+            _cachedDisplayDevices = [];
+            foreach (DisplayInfo d in _cachedDisplays)
+            {
+                _cachedDisplayDevices.Add(d.DeviceName);
+            }
         }
 
-        // Capture baseline ramps lazily right before our first gamma modification so we preserve
-        // whatever ICC / Night Light state was active instead of holding a stale ramp from app launch.
         if (!_hasModifiedGamma)
         {
             CaptureOriginalGammaRampsLocked(_cachedDisplayDevices, clearExisting: true);
@@ -563,35 +756,100 @@ public sealed class DisplayColorService : IDisposable
         return true;
     }
 
-    private static List<string> EnumerateActiveDisplayDevices()
+    private static List<DisplayInfo> EnumerateDisplayInfos()
     {
-        var result = new List<string>();
-        uint deviceIndex = 0;
+        var result = new List<DisplayInfo>();
+        int monitorNumber = 1;
 
-        while (true)
+        NativeMethods.MonitorEnumProc callback = (IntPtr hMonitor, IntPtr _, ref NativeMethods.Rect _, IntPtr _) =>
         {
-            var device = new NativeMethods.DisplayDevice
+            var info = new NativeMethods.MonitorInfoEx
             {
-                cb = Marshal.SizeOf<NativeMethods.DisplayDevice>()
+                cbSize = Marshal.SizeOf<NativeMethods.MonitorInfoEx>()
             };
 
-            if (!NativeMethods.EnumDisplayDevices(null, deviceIndex, ref device, 0))
+            if (NativeMethods.GetMonitorInfo(hMonitor, ref info) && !string.IsNullOrWhiteSpace(info.szDevice))
             {
-                break;
+                bool isPrimary = (info.dwFlags & NativeMethods.MONITORINFOF_PRIMARY) != 0;
+                string monitorName = ResolveMonitorFriendlyString(info.szDevice);
+                string primaryTag = isPrimary ? " [Primary]" : string.Empty;
+                string label = string.IsNullOrWhiteSpace(monitorName)
+                    ? $"Monitor {monitorNumber}{primaryTag}"
+                    : $"Monitor {monitorNumber}: {monitorName}{primaryTag}";
+
+                result.Add(new DisplayInfo
+                {
+                    DeviceName = info.szDevice,
+                    FriendlyName = label,
+                    IsPrimary = isPrimary,
+                    HMonitor = hMonitor
+                });
+                monitorNumber++;
             }
 
-            bool isAttached = (device.StateFlags & NativeMethods.DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
-            bool isMirroring = (device.StateFlags & NativeMethods.DISPLAY_DEVICE_MIRRORING_DRIVER) != 0;
+            return true;
+        };
 
-            if (isAttached && !isMirroring && !string.IsNullOrWhiteSpace(device.DeviceName))
+        NativeMethods.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, callback, IntPtr.Zero);
+        GC.KeepAlive(callback);
+
+        if (result.Count == 0)
+        {
+            uint deviceIndex = 0;
+            while (true)
             {
-                result.Add(device.DeviceName);
-            }
+                var device = new NativeMethods.DisplayDevice
+                {
+                    cb = Marshal.SizeOf<NativeMethods.DisplayDevice>()
+                };
 
-            deviceIndex++;
+                if (!NativeMethods.EnumDisplayDevices(null, deviceIndex, ref device, 0))
+                {
+                    break;
+                }
+
+                bool isAttached = (device.StateFlags & NativeMethods.DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+                bool isMirroring = (device.StateFlags & NativeMethods.DISPLAY_DEVICE_MIRRORING_DRIVER) != 0;
+                bool isPrimary = (device.StateFlags & NativeMethods.DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+
+                if (isAttached && !isMirroring && !string.IsNullOrWhiteSpace(device.DeviceName))
+                {
+                    string primaryTag = isPrimary ? " [Primary]" : string.Empty;
+                    result.Add(new DisplayInfo
+                    {
+                        DeviceName = device.DeviceName,
+                        FriendlyName = $"Monitor {monitorNumber}{primaryTag}",
+                        IsPrimary = isPrimary,
+                        HMonitor = IntPtr.Zero
+                    });
+                    monitorNumber++;
+                }
+
+                deviceIndex++;
+            }
         }
 
         return result;
+    }
+
+    private static string ResolveMonitorFriendlyString(string deviceName)
+    {
+        var mon = new NativeMethods.DisplayDevice
+        {
+            cb = Marshal.SizeOf<NativeMethods.DisplayDevice>()
+        };
+
+        if (NativeMethods.EnumDisplayDevices(deviceName, 0, ref mon, 0) &&
+            !string.IsNullOrWhiteSpace(mon.DeviceString))
+        {
+            string s = mon.DeviceString.Trim();
+            if (!string.Equals(s, "Generic PnP Monitor", StringComparison.OrdinalIgnoreCase))
+            {
+                return s;
+            }
+        }
+
+        return string.Empty;
     }
 
     private static NativeMethods.GammaRamp CreateEmptyRamp() => new()

@@ -1,34 +1,24 @@
 # LumaTray
 
-A lightweight, unintrusive, local-only, portable Windows 11 desktop app for real-time display color control from the system tray.
-
-<img width="442" height="678" alt="image" src="https://github.com/user-attachments/assets/61628dcd-10c4-4288-90fd-bafba33c3363" />
+A lightweight, unintrusive, local-only, portable Windows 11 desktop app for real-time display color control and automation from the system tray.
 
 ## Features
 
-- **Six Real-Time Display Controls**
-  - **Brightness** (`-50%` to `+50%`)
-  - **Contrast** (`50%` to `150%`)
-  - **Saturation** (`0%` to `200%`)
-  - **Hue** (`-180°` to `+180°`)
-  - **Gamma** (`0.50` to `2.50`)
-  - **Color Temperature** (`2700K` to `10000K`, normalized around `6500K`)
-  - Double-click any slider label or readout to reset that single control, or use **Effect: ON/OFF** to toggle bypass instantly.
-- **Built-in Ready-Made Presets**
-  - **Balanced Desktop** — Crisp, comfortable all-day clarity with gentle warmth.
-  - **Gaming** — Lifted shadows, sharper contrast, and richer target separation.
-  - **Visibility** — Boosted contrast and gamma lift for dark scenes and bright rooms.
-  - **Vibrant Color** — Punchy, vivid saturation for media without clipping highlights.
-  - **Neutral (Default)** — Unmodified native display output.
-- **Custom Presets (Create, Save, Save As, Import, Export)**
-  - Use **Save As...** to save any slider configuration as a named custom preset, and **Save** to update the currently edited custom preset in place with one click.
-  - Export a single preset or your entire custom preset pack as a portable `.json` file, and import `.json` preset files on any PC.
-- **System Tray First**
-  - Left-click the tray icon to toggle the compact flyout panel; right-click for instant preset switching, effect bypass, neutral reset, startup toggles, and exit.
-  - Closing the window hides it quietly to the tray; exiting cleanly restores your original display gamma ramps and neutral color matrix.
-- **Startup & Minimized Options**
-  - **Start with Windows** uses per-user Registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) — no administrator privileges required.
-  - **Start minimized to tray** (or launch with `--minimized`) starts silently in the tray with zero window flash.
+- **Core & Advanced Real-Time Display Controls**
+  - **Brightness** (`-50%` to `+50%`), **Contrast** (`50%` to `150%`), **Saturation** (`0%` to `200%`), **Hue** (`-180°` to `+180°`), **Gamma** (`0.50` to `2.50`, formatted consistently with invariant `.` decimal separator), and **Color Temperature** (`2700K` to `10000K`).
+  - **Advanced Color+ Drawer**: **Tint** (Green–Magenta `-50` to `+50`), **Black Level / Shadow Lift** (`-25` to `+25`), **Vibrance** (skin-tone-protective smart saturation `-50%` to `+100%`), **Per-Channel RGB Gain** (`50%` to `150%`), **Grayscale** (`0%` to `100%`), and **Color-Vision Correction / Simulation Filters** (Protanopia, Deuteranopia, Tritanopia).
+  - **Hardware Brightness (DDC/CI & Laptop LCD)**: Optional physical backlight slider (`0%` to `100%`) using `dxva2.dll` DDC/CI for external monitors with automatic fallback to Windows internal laptop LCD control (`\\.\LCD`).
+  - **Click-to-Type Exact Values**: Click any numeric slider readout (e.g., `115%`, `1.00`, `6500K`) to type an exact number by hand (`Enter` to apply, `Esc` to cancel); double-click any slider name to reset that single control.
+- **Automation & Multi-Monitor Workflow**
+  - **Per-Display Targeting & Sync**: Target **All Displays (Synced)** or select individual monitors independently via hardware LUT + DDC/CI, with one-click **Sync All**.
+  - **Per-App Auto-Profiles**: Automatically switch presets or bypass effects when specific `.exe` apps (e.g., games, Photoshop, DaVinci Resolve) are in focus, and restore your previous settings when leaving.
+  - **Global Hotkeys**: System-wide customizable shortcuts to toggle Effect ON/OFF, cycle starred presets, or nudge Brightness and Color Temp from any fullscreen window.
+  - **Time / Sunrise–Sunset Scheduling**: Smoothly fade between Day and Night presets over a configurable transition window (`1–60` minutes) using fixed times or a 100% offline NOAA solar calculator.
+  - **Tray Icon Quick Actions**: Right-click for instant Effect toggle, preset switching, display targeting, and optional **mouse-wheel scrolling over the tray icon** to adjust brightness on the fly.
+- **Preset Management & UI Polish**
+  - **Direct Save & Unsaved Indicator**: One-click **Save** to overwrite the active custom preset, **Save As...**, star/unstar (`★`/`☆`) for hotkey cycling, subtle modified indicator (`★ Name *`), and `.json` Import/Export.
+  - **Hold-to-Compare (A/B Preview)**: Hold the **Hold A/B** button (or hold `Alt` / `Space` while focused) to temporarily preview the raw native display.
+  - **Smooth Fades (~150ms)** & **Collapsible Advanced Drawer**: Optional smooth transition fades when switching presets or toggling effects, while keeping advanced controls tucked in a collapsible side drawer to preserve the compact default window.
 - **100% Local-Only & Portable**
   - Zero internet access, zero telemetry, zero external NuGet dependencies.
   - Saves `settings.json` and `presets.json` in a `data/` folder right next to `LumaTray.exe` (falls back to `%LocalAppData%\LumaTray` only if run from a read-only folder).
@@ -40,7 +30,6 @@ A lightweight, unintrusive, local-only, portable Windows 11 desktop app for real
 3. Download your preferred artifact from the completed workflow run:
    - **`LumaTray-win-x64-portable.zip`** (or `win-arm64`) — Self-contained single-file `LumaTray.exe` that runs on any Windows 11 PC with no extra runtime installation.
    - **`LumaTray-win-x64-lite.zip`** — Tiny framework-dependent `LumaTray.exe` if you already have the .NET 8 Desktop Runtime installed.
-4. *(Optional)* Push a git tag such as `v1.0.0` to automatically publish a GitHub Release with all ZIP archives attached.
 
 ## Build Locally on Windows 11
 
@@ -51,9 +40,3 @@ dotnet publish src/LumaTray/LumaTray.csproj -c Release -r win-x64 --self-contain
 ```
 
 Run `publish\LumaTray.exe`.
-
-## How It Works Under the Hood
-
-- **Brightness, Contrast, Saturation, Hue, and Color Temperature** are composed into a 5×5 `MAGCOLOREFFECT` matrix applied in real time by the Windows Desktop Window Manager via `Magnification.dll` (`MagSetFullscreenColorEffect`).
-- **Gamma** is applied across all connected monitors via hardware LUTs using `gdi32.dll` (`SetDeviceGammaRamp`) only when Gamma differs from `1.00`, capturing each monitor's baseline ramp lazily right before modification and restoring it cleanly on reset, bypass, exit, or Windows sign-out to stay friendly with Windows 11 Night Light and ICC color profiles.
-- *Note:* If Windows HDR or Auto Color Management (ACM) is active on a monitor, Windows may lock legacy GDI gamma ramps while still allowing the 5×5 color matrix adjustments. LumaTray handles this gracefully and reports the active status in its footer.

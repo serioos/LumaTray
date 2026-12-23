@@ -19,7 +19,15 @@ public sealed class StorageService
         nameof(ColorSettings.Saturation),
         nameof(ColorSettings.Hue),
         nameof(ColorSettings.Gamma),
-        nameof(ColorSettings.ColorTemperature)
+        nameof(ColorSettings.ColorTemperature),
+        nameof(ColorSettings.Tint),
+        nameof(ColorSettings.RedGain),
+        nameof(ColorSettings.GreenGain),
+        nameof(ColorSettings.BlueGain),
+        nameof(ColorSettings.BlackLevel),
+        nameof(ColorSettings.Vibrance),
+        nameof(ColorSettings.Grayscale),
+        nameof(ColorSettings.ColorVisionMode)
     ];
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -45,7 +53,6 @@ public sealed class StorageService
             return portableDir;
         }
 
-        // Fallback only if launched from a read-only directory (e.g., Program Files)
         string localAppDataDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "LumaTray");
@@ -54,7 +61,6 @@ public sealed class StorageService
             return localAppDataDir;
         }
 
-        // Last-resort fallback to user temp directory
         string tempDir = Path.Combine(Path.GetTempPath(), "LumaTray");
         TryEnsureWritableDirectory(tempDir);
         return tempDir;
@@ -87,6 +93,42 @@ public sealed class StorageService
                 if (config is not null)
                 {
                     config.CurrentSettings = (config.CurrentSettings ?? ColorSettings.Neutral()).Clamped();
+                    config.SelectedDisplayId = string.IsNullOrWhiteSpace(config.SelectedDisplayId)
+                        ? AppConfig.AllDisplaysTarget
+                        : config.SelectedDisplayId.Trim();
+                    config.SmoothFadeMs = Math.Clamp(config.SmoothFadeMs <= 0 ? 150 : config.SmoothFadeMs, 50, 1000);
+
+                    var cleanPerDisplay = new Dictionary<string, ColorSettings>(StringComparer.OrdinalIgnoreCase);
+                    if (config.PerDisplaySettings is not null)
+                    {
+                        foreach (KeyValuePair<string, ColorSettings> kvp in config.PerDisplaySettings)
+                        {
+                            if (!string.IsNullOrWhiteSpace(kvp.Key) && kvp.Value is not null)
+                            {
+                                cleanPerDisplay[kvp.Key.Trim()] = kvp.Value.Clamped();
+                            }
+                        }
+                    }
+                    config.PerDisplaySettings = cleanPerDisplay;
+
+                    config.StarredBuiltInPresets = (config.StarredBuiltInPresets ?? [])
+                        .Where(s => !string.IsNullOrWhiteSpace(s))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+
+                    config.AppProfiles = (config.AppProfiles ?? [])
+                        .Where(r => r is not null && !string.IsNullOrWhiteSpace(r.ProcessName))
+                        .Select(r => new AppProfileRule
+                        {
+                            ProcessName = Path.GetFileName(r.ProcessName.Trim()),
+                            Action = r.Action,
+                            PresetName = string.IsNullOrWhiteSpace(r.PresetName) ? null : r.PresetName.Trim(),
+                            Enabled = r.Enabled
+                        })
+                        .ToList();
+
+                    config.Schedule = (config.Schedule ?? new ScheduleConfig()).Clamped();
+                    config.Hotkeys = (config.Hotkeys ?? new HotkeyConfig()).Normalized();
                     return config;
                 }
             }
@@ -148,7 +190,7 @@ public sealed class StorageService
         var envelope = new PresetExportEnvelope
         {
             App = "LumaTray",
-            SchemaVersion = 1,
+            SchemaVersion = 2,
             ExportedUtc = DateTime.UtcNow,
             Presets = presets.Select(p =>
             {
@@ -199,7 +241,6 @@ public sealed class StorageService
             }
             else if (HasAnyColorSettingsProperty(root))
             {
-                // Allow importing a raw ColorSettings JSON file as a preset named after the file
                 ColorSettings? raw = root.Deserialize<ColorSettings>(JsonOptions);
                 if (raw is not null)
                 {
@@ -309,6 +350,7 @@ public sealed class StorageService
             {
                 Name = cleanName,
                 Description = cleanDesc,
+                IsStarred = preset.IsStarred,
                 IsBuiltIn = false,
                 Settings = (preset.Settings ?? ColorSettings.Neutral()).Clamped()
             });
