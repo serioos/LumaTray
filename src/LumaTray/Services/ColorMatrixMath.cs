@@ -19,12 +19,18 @@ public static class ColorMatrixMath
     public static float[] BuildIdentityMatrix()
     {
         float[] m = new float[25];
-        m[0] = 1f;
-        m[6] = 1f;
-        m[12] = 1f;
-        m[18] = 1f;
-        m[24] = 1f;
+        WriteIdentityMatrix(m);
         return m;
+    }
+
+    public static void WriteIdentityMatrix(float[] destination)
+    {
+        Array.Clear(destination, 0, destination.Length);
+        destination[0] = 1f;
+        destination[6] = 1f;
+        destination[12] = 1f;
+        destination[18] = 1f;
+        destination[24] = 1f;
     }
 
     public static bool AreMatricesNearlyEqual(float[]? a, float[]? b, float epsilon = 1e-4f)
@@ -47,15 +53,24 @@ public static class ColorMatrixMath
 
     /// <summary>
     /// Builds a composed 5x5 row-major matrix:
-    /// ColorTemperature -> Tint -> RGB Gain -> Hue -> Saturation -> Vibrance -> Grayscale -> ColorVision -> Contrast -> BlackLevel -> Brightness.
+    /// Hue -> Saturation -> Vibrance -> Grayscale -> ColorTemperature -> Tint -> RGB Gain -> ColorVision -> Contrast -> BlackLevel -> Brightness.
+    /// Grayscale runs before ColorTemperature/Tint so warm monochrome presets (e.g. Reading Mono) retain their warm tone.
     /// Row-vector convention: [R', G', B', A', 1] = [R, G, B, A, 1] * M.
     /// </summary>
     public static float[] BuildColorEffectMatrix(ColorSettings rawSettings)
     {
+        float[] flat = new float[25];
+        BuildColorEffectMatrix(rawSettings, flat);
+        return flat;
+    }
+
+    public static void BuildColorEffectMatrix(ColorSettings rawSettings, float[] destination)
+    {
         ColorSettings s = rawSettings.Clamped();
         if (s.IsMatrixNeutral())
         {
-            return BuildIdentityMatrix();
+            WriteIdentityMatrix(destination);
+            return;
         }
 
         Span<double> result = stackalloc double[25];
@@ -64,41 +79,7 @@ public static class ColorMatrixMath
 
         SetIdentity(result);
 
-        // 1. Color temperature (Kelvin)
-        if (s.ColorTemperature != ColorSettings.DefaultTemperature)
-        {
-            (double tr, double tg, double tb) = KelvinToNormalizedRgb(s.ColorTemperature);
-            SetIdentity(step);
-            step[0] = tr;
-            step[6] = tg;
-            step[12] = tb;
-            MultiplyInPlace(result, step, scratch);
-        }
-
-        // 2. Tint (Green <-> Magenta axis)
-        if (s.Tint != ColorSettings.DefaultTint)
-        {
-            (double rMul, double gMul, double bMul) = TintToNormalizedRgb(s.Tint);
-            SetIdentity(step);
-            step[0] = rMul;
-            step[6] = gMul;
-            step[12] = bMul;
-            MultiplyInPlace(result, step, scratch);
-        }
-
-        // 3. Per-channel RGB Gain
-        if (s.RedGain != ColorSettings.DefaultRgbGain ||
-            s.GreenGain != ColorSettings.DefaultRgbGain ||
-            s.BlueGain != ColorSettings.DefaultRgbGain)
-        {
-            SetIdentity(step);
-            step[0] = s.RedGain / 100.0;
-            step[6] = s.GreenGain / 100.0;
-            step[12] = s.BlueGain / 100.0;
-            MultiplyInPlace(result, step, scratch);
-        }
-
-        // 4. Hue rotation (degrees around neutral gray axis (1, 1, 1))
+        // 1. Hue rotation (degrees around neutral gray axis (1, 1, 1))
         if (s.Hue != ColorSettings.DefaultHue)
         {
             double rad = s.Hue * Math.PI / 180.0;
@@ -123,14 +104,14 @@ public static class ColorMatrixMath
             MultiplyInPlace(result, step, scratch);
         }
 
-        // 5. Saturation (Rec. 709 luminance-preserving)
+        // 2. Saturation (Rec. 709 luminance-preserving)
         if (s.Saturation != ColorSettings.DefaultSaturation)
         {
             ApplySaturationStep(step, s.Saturation / 100.0);
             MultiplyInPlace(result, step, scratch);
         }
 
-        // 6. Vibrance (skin-tone-protective smart saturation: boosts muted blues/greens more than reds/skin tones)
+        // 3. Vibrance (skin-tone-protective smart saturation with exact Rec. 709 luminance preservation)
         if (s.Vibrance != ColorSettings.DefaultVibrance)
         {
             double v = s.Vibrance / 100.0;
@@ -139,7 +120,7 @@ public static class ColorMatrixMath
             double satB = Math.Max(0.0, 1.0 + v * 0.96);
 
             SetIdentity(step);
-            // Each output column sums to 1.0 so neutral grays remain strictly neutral
+            // Initial channel-weighted saturation (columns sum to 1.0 -> grays strictly neutral)
             step[0] = (1.0 - satR) * LumaR + satR;
             step[5] = (1.0 - satR) * LumaG;
             step[10] = (1.0 - satR) * LumaB;
@@ -152,14 +133,57 @@ public static class ColorMatrixMath
             step[7] = (1.0 - satB) * LumaG;
             step[12] = (1.0 - satB) * LumaB + satB;
 
+            // Project out per-row Rec. 709 luminance drift so both neutral grays and luminance are preserved
+            double driftR = (step[0] * LumaR + step[1] * LumaG + step[2] * LumaB) - LumaR;
+            double driftG = (step[5] * LumaR + step[6] * LumaG + step[7] * LumaB) - LumaG;
+            double driftB = (step[10] * LumaR + step[11] * LumaG + step[12] * LumaB) - LumaB;
+
+            step[0] -= driftR; step[1] -= driftR; step[2] -= driftR;
+            step[5] -= driftG; step[6] -= driftG; step[7] -= driftG;
+            step[10] -= driftB; step[11] -= driftB; step[12] -= driftB;
+
             MultiplyInPlace(result, step, scratch);
         }
 
-        // 7. Monochrome / Grayscale blend (0..100%)
+        // 4. Monochrome / Grayscale blend (0..100%) — applied before ColorTemp/Tint so warm mono works
         if (s.Grayscale != ColorSettings.DefaultGrayscale)
         {
             double sat = 1.0 - (s.Grayscale / 100.0);
             ApplySaturationStep(step, sat);
+            MultiplyInPlace(result, step, scratch);
+        }
+
+        // 5. Color temperature (Kelvin)
+        if (s.ColorTemperature != ColorSettings.DefaultTemperature)
+        {
+            (double tr, double tg, double tb) = KelvinToNormalizedRgb(s.ColorTemperature);
+            SetIdentity(step);
+            step[0] = tr;
+            step[6] = tg;
+            step[12] = tb;
+            MultiplyInPlace(result, step, scratch);
+        }
+
+        // 6. Tint (Green <-> Magenta axis)
+        if (s.Tint != ColorSettings.DefaultTint)
+        {
+            (double rMul, double gMul, double bMul) = TintToNormalizedRgb(s.Tint);
+            SetIdentity(step);
+            step[0] = rMul;
+            step[6] = gMul;
+            step[12] = bMul;
+            MultiplyInPlace(result, step, scratch);
+        }
+
+        // 7. Per-channel RGB Gain
+        if (s.RedGain != ColorSettings.DefaultRgbGain ||
+            s.GreenGain != ColorSettings.DefaultRgbGain ||
+            s.BlueGain != ColorSettings.DefaultRgbGain)
+        {
+            SetIdentity(step);
+            step[0] = s.RedGain / 100.0;
+            step[6] = s.GreenGain / 100.0;
+            step[12] = s.BlueGain / 100.0;
             MultiplyInPlace(result, step, scratch);
         }
 
@@ -216,13 +240,10 @@ public static class ColorMatrixMath
             MultiplyInPlace(result, step, scratch);
         }
 
-        float[] flat = new float[25];
         for (int i = 0; i < 25; i++)
         {
-            flat[i] = (float)result[i];
+            destination[i] = (float)result[i];
         }
-
-        return flat;
     }
 
     private static void ApplySaturationStep(Span<double> step, double sat)
@@ -278,7 +299,6 @@ public static class ColorMatrixMath
                 break;
 
             case ColorVisionMode.ProtanopiaCorrect:
-                // Daltonization: shift lost red-green contrast into green & blue channels while keeping grays neutral
                 SetColorMatrix3x3(step,
                     1.00000, 0.00000, 0.00000,
                     0.30333, 0.69667, 0.00000,
@@ -286,7 +306,6 @@ public static class ColorMatrixMath
                 break;
 
             case ColorVisionMode.DeuteranopiaCorrect:
-                // Daltonization: shift green-red error into red & blue channels while keeping grays neutral
                 SetColorMatrix3x3(step,
                     0.73750, 0.26250, 0.00000,
                     0.00000, 1.00000, 0.00000,
@@ -294,7 +313,6 @@ public static class ColorMatrixMath
                 break;
 
             case ColorVisionMode.TritanopiaCorrect:
-                // Daltonization: shift blue-yellow error into red & green channels while keeping grays neutral
                 SetColorMatrix3x3(step,
                     1.00000, 0.33250, -0.33250,
                     0.00000, 1.33250, -0.33250,
@@ -303,18 +321,14 @@ public static class ColorMatrixMath
         }
     }
 
-    // Assigns column-vector 3x3 rows (rOut, gOut, bOut) into our row-vector 5x5 matrix.
     private static void SetColorMatrix3x3(
         Span<double> step,
         double rr, double rg, double rb,
         double gr, double gg, double gb,
         double br, double bg, double bb)
     {
-        // Output R = R*rr + G*rg + B*rb -> column 0
         step[0] = rr; step[5] = rg; step[10] = rb;
-        // Output G = R*gr + G*gg + B*gb -> column 1
         step[1] = gr; step[6] = gg; step[11] = gb;
-        // Output B = R*br + G*bg + B*bb -> column 2
         step[2] = br; step[7] = bg; step[12] = bb;
     }
 
@@ -326,8 +340,7 @@ public static class ColorMatrixMath
             return (1.0, 1.0, 1.0);
         }
 
-        // Negative = greener, Positive = more magenta
-        double t = (clamped / 100.0) * 0.36; // [-0.18 .. +0.18]
+        double t = (clamped / 100.0) * 0.36;
         double r = 1.0 + t * 0.5;
         double g = 1.0 - t;
         double b = 1.0 + t * 0.5;
@@ -343,10 +356,6 @@ public static class ColorMatrixMath
         return (r, g, b);
     }
 
-    /// <summary>
-    /// Converts color temperature in Kelvin [2700..10000] to RGB multipliers normalized to 6500K = (1, 1, 1).
-    /// Based on Tanner Helland's Planckian locus approximation.
-    /// </summary>
     public static (double R, double G, double B) KelvinToNormalizedRgb(int kelvin)
     {
         int clamped = Math.Clamp(kelvin, ColorSettings.MinTemperature, ColorSettings.MaxTemperature);
@@ -361,7 +370,6 @@ public static class ColorMatrixMath
         double ng = g / Ref6500.G;
         double nb = b / Ref6500.B;
 
-        // Normalize so the strongest channel is 1.0 (prevents highlight clipping)
         double maxChannel = Math.Max(nr, Math.Max(ng, nb));
         if (maxChannel > 0.0)
         {
@@ -400,17 +408,22 @@ public static class ColorMatrixMath
 
     internal static NativeMethods.GammaRamp BuildGammaRamp(double gamma, NativeMethods.GammaRamp? baseline)
     {
-        double safeGamma = double.IsFinite(gamma)
-            ? Math.Clamp(gamma, ColorSettings.MinGamma, ColorSettings.MaxGamma)
-            : ColorSettings.DefaultGamma;
-        double invGamma = 1.0 / safeGamma;
-
         var ramp = new NativeMethods.GammaRamp
         {
             Red = new ushort[256],
             Green = new ushort[256],
             Blue = new ushort[256]
         };
+        BuildGammaRamp(gamma, baseline, ref ramp);
+        return ramp;
+    }
+
+    internal static void BuildGammaRamp(double gamma, NativeMethods.GammaRamp? baseline, ref NativeMethods.GammaRamp destination)
+    {
+        double safeGamma = double.IsFinite(gamma)
+            ? Math.Clamp(gamma, ColorSettings.MinGamma, ColorSettings.MaxGamma)
+            : ColorSettings.DefaultGamma;
+        double invGamma = 1.0 / safeGamma;
 
         bool hasBaseline = baseline.HasValue &&
                            baseline.Value.Red is { Length: 256 } &&
@@ -422,9 +435,9 @@ public static class ColorMatrixMath
             NativeMethods.GammaRamp baseRamp = baseline!.Value;
             for (int i = 0; i < 256; i++)
             {
-                ramp.Red[i] = ApplyGammaToValue(baseRamp.Red[i], invGamma);
-                ramp.Green[i] = ApplyGammaToValue(baseRamp.Green[i], invGamma);
-                ramp.Blue[i] = ApplyGammaToValue(baseRamp.Blue[i], invGamma);
+                destination.Red[i] = ApplyGammaToValue(baseRamp.Red[i], invGamma);
+                destination.Green[i] = ApplyGammaToValue(baseRamp.Green[i], invGamma);
+                destination.Blue[i] = ApplyGammaToValue(baseRamp.Blue[i], invGamma);
             }
         }
         else
@@ -433,20 +446,30 @@ public static class ColorMatrixMath
             {
                 double normalized = i / 255.0;
                 ushort val = (ushort)Math.Clamp(Math.Round(Math.Pow(normalized, invGamma) * 65535.0), 0.0, 65535.0);
-                ramp.Red[i] = val;
-                ramp.Green[i] = val;
-                ramp.Blue[i] = val;
+                destination.Red[i] = val;
+                destination.Green[i] = val;
+                destination.Blue[i] = val;
             }
         }
-
-        return ramp;
     }
 
     /// <summary>
-    /// Builds a per-monitor 256-entry LUT combining Gamma, Color Temperature, Tint, RGB Gain, Contrast, Black Level, and Brightness.
-    /// Used when targeting an individual monitor independently via GDI SetDeviceGammaRamp.
+    /// Builds a per-monitor 256-entry LUT combining Color Temperature, Tint, RGB Gain, Contrast, Black Level, Brightness, and Gamma.
+    /// Applies Gamma last to match the All-Displays DWM matrix + hardware gamma pipeline.
     /// </summary>
     internal static NativeMethods.GammaRamp BuildPerMonitorLutRamp(ColorSettings rawSettings, NativeMethods.GammaRamp? baseline)
+    {
+        var ramp = new NativeMethods.GammaRamp
+        {
+            Red = new ushort[256],
+            Green = new ushort[256],
+            Blue = new ushort[256]
+        };
+        BuildPerMonitorLutRamp(rawSettings, baseline, ref ramp);
+        return ramp;
+    }
+
+    internal static void BuildPerMonitorLutRamp(ColorSettings rawSettings, NativeMethods.GammaRamp? baseline, ref NativeMethods.GammaRamp destination)
     {
         ColorSettings s = rawSettings.Clamped();
         double invGamma = 1.0 / s.Gamma;
@@ -461,13 +484,6 @@ public static class ColorMatrixMath
         double blackLift = (s.BlackLevel / 100.0) * 0.48;
         double brightness = (s.Brightness / 100.0) * 0.70;
 
-        var ramp = new NativeMethods.GammaRamp
-        {
-            Red = new ushort[256],
-            Green = new ushort[256],
-            Blue = new ushort[256]
-        };
-
         bool hasBaseline = baseline.HasValue &&
                            baseline.Value.Red is { Length: 256 } &&
                            baseline.Value.Green is { Length: 256 } &&
@@ -479,12 +495,10 @@ public static class ColorMatrixMath
             double baseG = hasBaseline ? baseline!.Value.Green[i] / 65535.0 : i / 255.0;
             double baseB = hasBaseline ? baseline!.Value.Blue[i] / 65535.0 : i / 255.0;
 
-            ramp.Red[i] = EvaluateLutChannel(baseR, invGamma, gainR, contrast, blackLift, brightness);
-            ramp.Green[i] = EvaluateLutChannel(baseG, invGamma, gainG, contrast, blackLift, brightness);
-            ramp.Blue[i] = EvaluateLutChannel(baseB, invGamma, gainB, contrast, blackLift, brightness);
+            destination.Red[i] = EvaluateLutChannel(baseR, invGamma, gainR, contrast, blackLift, brightness);
+            destination.Green[i] = EvaluateLutChannel(baseG, invGamma, gainG, contrast, blackLift, brightness);
+            destination.Blue[i] = EvaluateLutChannel(baseB, invGamma, gainB, contrast, blackLift, brightness);
         }
-
-        return ramp;
     }
 
     private static ushort EvaluateLutChannel(
@@ -495,11 +509,12 @@ public static class ColorMatrixMath
         double blackLift,
         double brightness)
     {
-        double y = Math.Pow(Math.Clamp(x, 0.0, 1.0), invGamma);
+        double y = Math.Clamp(x, 0.0, 1.0);
         y *= channelGain;
         y = (y - 0.5) * contrast + 0.5;
         y = y * (1.0 - blackLift) + blackLift;
         y += brightness;
+        y = Math.Pow(Math.Clamp(y, 0.0, 1.0), invGamma);
         return (ushort)Math.Clamp(Math.Round(y * 65535.0), 0.0, 65535.0);
     }
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using LumaTray.Models;
@@ -24,6 +25,7 @@ public sealed partial class MainForm
     private SliderRow _greenGainRow = null!;
     private SliderRow _blueGainRow = null!;
     private SliderRow _grayscaleRow = null!;
+    private Label _cvdLabel = null!;
     private ComboBox _colorVisionCombo = null!;
 
     // Tab 2: Hardware & UI Polish
@@ -33,6 +35,12 @@ public sealed partial class MainForm
     private NumericUpDown _smoothFadeMsUpDown = null!;
     private CheckBox _trayWheelCheck = null!;
     private bool _suppressHwBrightnessEvent;
+    private int _hwQueryVersion;
+    private readonly object _hwWriteSync = new();
+    private bool _hwWriteRunning;
+    private bool _hwWritePending;
+    private int _hwPendingPercent;
+    private string _hwPendingTargetId = AppConfig.AllDisplaysTarget;
 
     // Tab 3: Auto-Apps
     private CheckBox _autoProfilesEnableCheck = null!;
@@ -107,6 +115,7 @@ public sealed partial class MainForm
 
     private void SwitchDrawerTab(int index)
     {
+        CancelAllInlineSliderEdits();
         for (int i = 0; i < _drawerTabPanels.Length; i++)
         {
             bool active = i == index;
@@ -126,7 +135,10 @@ public sealed partial class MainForm
     {
         bool expanded = _config.AdvancedDrawerExpanded;
         _drawerContainer.Visible = expanded;
-        ClientSize = new Size(expanded ? ExpandedWidth : CollapsedWidth, WindowHeight);
+
+        Size logicalSize = new(expanded ? ExpandedWidth : CollapsedWidth, WindowHeight);
+        ClientSize = IsHandleCreated ? LogicalToDeviceUnits(logicalSize) : logicalSize;
+
         _advancedToggleButton.Text = expanded
             ? "▾ Hide Advanced & Automation"
             : "▸ Advanced & Automation  (Color+, RGB, DDC/CI, Auto-Apps, Schedule, Hotkeys)";
@@ -138,6 +150,10 @@ public sealed partial class MainForm
             if (Right > work.Right - 8)
             {
                 Left = Math.Max(work.Left + 8, work.Right - Width - 12);
+            }
+            if (Bottom > work.Bottom - 8)
+            {
+                Top = Math.Max(work.Top + 8, work.Bottom - Height - 12);
             }
         }
     }
@@ -241,7 +257,7 @@ public sealed partial class MainForm
             sliderWidth: 214, labelWidth: 92, valueWidth: 60, toolTip: _toolTip);
         y += step + 4;
 
-        var cvdLabel = new Label
+        _cvdLabel = new Label
         {
             Text = "Color Vision",
             Location = new Point(14, y + 4),
@@ -275,20 +291,21 @@ public sealed partial class MainForm
         resetColorPlusBtn.Font = _fontSmall;
         resetColorPlusBtn.Click += (_, _) =>
         {
-            _suppressUiEvents = true;
-            _tintRow.Value = ColorSettings.DefaultTint;
-            _blackLevelRow.Value = ColorSettings.DefaultBlackLevel;
-            _vibranceRow.Value = ColorSettings.DefaultVibrance;
-            _redGainRow.Value = ColorSettings.DefaultRgbGain;
-            _greenGainRow.Value = ColorSettings.DefaultRgbGain;
-            _blueGainRow.Value = ColorSettings.DefaultRgbGain;
-            _grayscaleRow.Value = ColorSettings.DefaultGrayscale;
-            _colorVisionCombo.SelectedIndex = 0;
-            _suppressUiEvents = false;
+            using (SuppressUiEvents())
+            {
+                _tintRow.Value = ColorSettings.DefaultTint;
+                _blackLevelRow.Value = ColorSettings.DefaultBlackLevel;
+                _vibranceRow.Value = ColorSettings.DefaultVibrance;
+                _redGainRow.Value = ColorSettings.DefaultRgbGain;
+                _greenGainRow.Value = ColorSettings.DefaultRgbGain;
+                _blueGainRow.Value = ColorSettings.DefaultRgbGain;
+                _grayscaleRow.Value = ColorSettings.DefaultGrayscale;
+                _colorVisionCombo.SelectedIndex = 0;
+            }
             OnSliderValueChanged(this, EventArgs.Empty);
         };
 
-        tab.Controls.AddRange([cvdLabel, _colorVisionCombo, resetColorPlusBtn]);
+        tab.Controls.AddRange([_cvdLabel, _colorVisionCombo, resetColorPlusBtn]);
     }
 
     private void SetColorVisionComboValue(ColorVisionMode mode)
@@ -352,7 +369,11 @@ public sealed partial class MainForm
 
         var refreshHwBtn = CreateFlatButton("Refresh", new Point(296, 122), new Size(86, 26), ThemeColors.BgInput);
         refreshHwBtn.Font = _fontSmall;
-        refreshHwBtn.Click += (_, _) => RefreshHardwareBrightnessAsync();
+        refreshHwBtn.Click += (_, _) =>
+        {
+            _hardwareBrightnessService.InvalidateCache();
+            RefreshHardwareBrightnessAsync();
+        };
 
         var uiHeader = new Label
         {
@@ -373,7 +394,7 @@ public sealed partial class MainForm
         };
         _smoothFadeCheck.CheckedChanged += (_, _) =>
         {
-            if (_suppressUiEvents) return;
+            if (IsSuppressingUiEvents) return;
             _config.SmoothFadeEnabled = _smoothFadeCheck.Checked;
             _smoothFadeMsUpDown.Enabled = _config.SmoothFadeEnabled;
             ScheduleConfigSave();
@@ -400,7 +421,7 @@ public sealed partial class MainForm
         };
         _smoothFadeMsUpDown.ValueChanged += (_, _) =>
         {
-            if (_suppressUiEvents) return;
+            if (IsSuppressingUiEvents) return;
             _config.SmoothFadeMs = (int)_smoothFadeMsUpDown.Value;
             ScheduleConfigSave();
         };
@@ -415,7 +436,7 @@ public sealed partial class MainForm
         };
         _trayWheelCheck.CheckedChanged += (_, _) =>
         {
-            if (_suppressUiEvents) return;
+            if (IsSuppressingUiEvents) return;
             _config.TrayWheelBrightnessEnabled = _trayWheelCheck.Checked;
             SyncTrayWheelState();
             ScheduleConfigSave();
@@ -439,7 +460,6 @@ public sealed partial class MainForm
 
     private void OnHardwareBrightnessSliderChanged(object? sender, EventArgs e)
     {
-        _hwBrightnessRow.RefreshValueText();
         if (_suppressHwBrightnessEvent) return;
         _hwBrightnessDebounceTimer.Stop();
         _hwBrightnessDebounceTimer.Start();
@@ -447,24 +467,39 @@ public sealed partial class MainForm
 
     private void RefreshHardwareBrightnessAsync()
     {
+        int version = Interlocked.Increment(ref _hwQueryVersion);
         IReadOnlyList<DisplayInfo> displays = _activeDisplays.ToArray();
         string targetId = _config.SelectedDisplayId;
 
         Task.Run(() => _hardwareBrightnessService.QueryBrightness(displays, targetId))
             .ContinueWith(t =>
             {
-                if (t.IsFaulted || IsDisposed || Disposing) return;
+                if (t.IsFaulted || IsDisposed || Disposing || version != Volatile.Read(ref _hwQueryVersion))
+                {
+                    return;
+                }
+
                 HardwareBrightnessService.HardwareBrightnessState state = t.Result;
                 SafeInvokeOnUiThread(() =>
                 {
-                    if (IsDisposed || Disposing) return;
+                    if (IsDisposed || Disposing || version != Volatile.Read(ref _hwQueryVersion))
+                    {
+                        return;
+                    }
+
                     _suppressHwBrightnessEvent = true;
-                    _hwBrightnessRow.Slider.Enabled = state.IsSupported;
-                    _hwBrightnessRow.Value = state.CurrentPercent;
-                    _hwBrightnessStatusLabel.Text = state.IsSupported
-                        ? $"Connected via {state.BackendName} ({state.CurrentPercent}%)"
-                        : $"Unavailable: {state.BackendName}";
-                    _suppressHwBrightnessEvent = false;
+                    try
+                    {
+                        _hwBrightnessRow.SetEnabled(state.IsSupported, "Hardware backlight control not supported on selected monitor");
+                        _hwBrightnessRow.Value = state.CurrentPercent;
+                        _hwBrightnessStatusLabel.Text = state.IsSupported
+                            ? $"Connected via {state.BackendName} ({state.CurrentPercent}%)"
+                            : $"Unavailable: {state.BackendName}";
+                    }
+                    finally
+                    {
+                        _suppressHwBrightnessEvent = false;
+                    }
                 });
             });
     }
@@ -473,22 +508,65 @@ public sealed partial class MainForm
     {
         _hwBrightnessDebounceTimer.Stop();
         int targetPercent = _hwBrightnessRow.Value;
-        IReadOnlyList<DisplayInfo> displays = _activeDisplays.ToArray();
         string targetId = _config.SelectedDisplayId;
+        IReadOnlyList<DisplayInfo> displays = _activeDisplays.ToArray();
 
-        Task.Run(() => _hardwareBrightnessService.SetBrightness(displays, targetId, targetPercent))
-            .ContinueWith(t =>
+        bool shouldStartWorker = false;
+        lock (_hwWriteSync)
+        {
+            _hwPendingPercent = targetPercent;
+            _hwPendingTargetId = targetId;
+            _hwWritePending = true;
+            if (!_hwWriteRunning)
             {
-                if (t.IsFaulted || IsDisposed || Disposing) return;
-                bool ok = t.Result;
+                _hwWriteRunning = true;
+                shouldStartWorker = true;
+            }
+        }
+
+        if (!shouldStartWorker)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            while (true)
+            {
+                int percentToApply;
+                string idToApply;
+                lock (_hwWriteSync)
+                {
+                    if (!_hwWritePending)
+                    {
+                        _hwWriteRunning = false;
+                        return;
+                    }
+
+                    percentToApply = _hwPendingPercent;
+                    idToApply = _hwPendingTargetId;
+                    _hwWritePending = false;
+                }
+
+                if (IsDisposed || Disposing)
+                {
+                    lock (_hwWriteSync)
+                    {
+                        _hwWriteRunning = false;
+                    }
+                    return;
+                }
+
+                bool ok = _hardwareBrightnessService.SetBrightness(displays, idToApply, percentToApply);
                 SafeInvokeOnUiThread(() =>
                 {
                     if (IsDisposed || Disposing) return;
                     _hwBrightnessStatusLabel.Text = ok
-                        ? $"Backlight set to {targetPercent}%"
+                        ? $"Backlight set to {percentToApply}%"
                         : "Monitor did not accept DDC/CI command";
                 });
-            });
+            }
+        });
     }
 
     // -------------------------------------------------------------------------
@@ -524,17 +602,15 @@ public sealed partial class MainForm
         };
         _autoProfilesEnableCheck.CheckedChanged += (_, _) =>
         {
-            if (_suppressUiEvents) return;
+            if (IsSuppressingUiEvents) return;
             _config.AutoProfilesEnabled = _autoProfilesEnableCheck.Checked;
             if (_config.AutoProfilesEnabled)
             {
-                _lastForegroundExe = null;
-                _autoProfileTimer.Start();
+                StartAutoProfileMonitoring();
             }
             else
             {
-                _autoProfileTimer.Stop();
-                _activeAutoRule = null;
+                StopAutoProfileMonitoring(restorePrevious: true);
                 _autoProfileLiveLabel.Text = "Auto-Profiles paused";
             }
             ScheduleConfigSave();
@@ -600,9 +676,24 @@ public sealed partial class MainForm
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
 
         AppProfileRule rule = dialog.ResultRule;
+        bool replacedActive = _activeAutoRule is not null &&
+                              string.Equals(_activeAutoRule.ProcessName, rule.ProcessName, StringComparison.OrdinalIgnoreCase);
+
         _config.AppProfiles.RemoveAll(r => string.Equals(r.ProcessName, rule.ProcessName, StringComparison.OrdinalIgnoreCase));
         _config.AppProfiles.Add(rule);
         RefreshAppRulesList();
+
+        if (replacedActive)
+        {
+            RestorePreAutoProfileIfActive();
+        }
+
+        _lastForegroundExe = null;
+        if (_config.AutoProfilesEnabled)
+        {
+            PollForegroundAppAutoProfile();
+        }
+
         FlushPendingConfigSave(forceSave: true);
     }
 
@@ -616,14 +707,39 @@ public sealed partial class MainForm
         {
             _appRulesListBox.SelectedIndex = idx;
         }
+
+        if (!selected.Enabled && ReferenceEquals(_activeAutoRule, selected))
+        {
+            RestorePreAutoProfileIfActive();
+        }
+
+        _lastForegroundExe = null;
+        if (_config.AutoProfilesEnabled)
+        {
+            PollForegroundAppAutoProfile();
+        }
+
         FlushPendingConfigSave(forceSave: true);
     }
 
     private void RemoveSelectedAppRule()
     {
         if (_appRulesListBox.SelectedItem is not AppProfileRule selected) return;
+        bool wasActive = ReferenceEquals(_activeAutoRule, selected);
         _config.AppProfiles.Remove(selected);
         RefreshAppRulesList();
+
+        if (wasActive)
+        {
+            RestorePreAutoProfileIfActive();
+        }
+
+        _lastForegroundExe = null;
+        if (_config.AutoProfilesEnabled)
+        {
+            PollForegroundAppAutoProfile();
+        }
+
         FlushPendingConfigSave(forceSave: true);
     }
 
@@ -657,6 +773,12 @@ public sealed partial class MainForm
             ForeColor = ThemeColors.TextPrimary,
             Cursor = Cursors.Hand
         };
+        _scheduleEnableCheck.CheckedChanged += (_, _) =>
+        {
+            if (IsSuppressingUiEvents) return;
+            UpdateScheduleControlStates();
+            SaveAndApplyScheduleFromUi(showValidationErrors: false);
+        };
 
         var dayPresetLabel = new Label { Text = "Day Preset", Location = new Point(14, 70), AutoSize = true, ForeColor = ThemeColors.TextLabel };
         _scheduleDayPresetCombo = new ComboBox
@@ -687,6 +809,10 @@ public sealed partial class MainForm
             AutoSize = true,
             ForeColor = ThemeColors.TextPrimary
         };
+        _scheduleFixedRadio.CheckedChanged += (_, _) =>
+        {
+            if (!IsSuppressingUiEvents) UpdateScheduleControlStates();
+        };
 
         var dayTimeLbl = new Label { Text = "Day Start:", Location = new Point(34, 174), AutoSize = true, ForeColor = ThemeColors.TextLabel };
         _scheduleDayTimeBox = new TextBox
@@ -714,6 +840,10 @@ public sealed partial class MainForm
             Location = new Point(14, 212),
             AutoSize = true,
             ForeColor = ThemeColors.TextPrimary
+        };
+        _scheduleSolarRadio.CheckedChanged += (_, _) =>
+        {
+            if (!IsSuppressingUiEvents) UpdateScheduleControlStates();
         };
 
         var latLbl = new Label { Text = "Latitude:", Location = new Point(34, 242), AutoSize = true, ForeColor = ThemeColors.TextLabel };
@@ -757,7 +887,7 @@ public sealed partial class MainForm
 
         var applyScheduleBtn = CreateFlatButton("Apply & Save Schedule", new Point(14, 326), new Size(176, 30), ThemeColors.AccentBlue);
         applyScheduleBtn.Font = _fontBold9;
-        applyScheduleBtn.Click += (_, _) => SaveAndApplyScheduleFromUi();
+        applyScheduleBtn.Click += (_, _) => SaveAndApplyScheduleFromUi(showValidationErrors: true);
 
         _scheduleLiveLabel = new Label
         {
@@ -776,6 +906,15 @@ public sealed partial class MainForm
             _scheduleSolarRadio, latLbl, _scheduleLatBox, lonLbl, _scheduleLonBox,
             fadeMinLbl, _scheduleFadeMinUpDown, applyScheduleBtn, _scheduleLiveLabel
         ]);
+    }
+
+    private void UpdateScheduleControlStates()
+    {
+        bool useSolar = _scheduleSolarRadio.Checked;
+        _scheduleDayTimeBox.Enabled = !useSolar;
+        _scheduleNightTimeBox.Enabled = !useSolar;
+        _scheduleLatBox.Enabled = useSolar;
+        _scheduleLonBox.Enabled = useSolar;
     }
 
     private void RefreshSchedulePresetDropdowns()
@@ -803,28 +942,59 @@ public sealed partial class MainForm
         Populate(_scheduleNightPresetCombo, _config.Schedule.NightPresetName);
     }
 
-    private void SaveAndApplyScheduleFromUi()
+    private void SaveAndApplyScheduleFromUi(bool showValidationErrors)
     {
+        bool useSolar = _scheduleSolarRadio.Checked;
         double lat = _config.Schedule.Latitude;
-        if (double.TryParse(_scheduleLatBox.Text.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedLat))
-        {
-            lat = parsedLat;
-        }
-
         double lon = _config.Schedule.Longitude;
-        if (double.TryParse(_scheduleLonBox.Text.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedLon))
+        string dayTime = _config.Schedule.DayStartTime;
+        string nightTime = _config.Schedule.NightStartTime;
+
+        if (useSolar)
         {
-            lon = parsedLon;
+            bool latOk = double.TryParse(_scheduleLatBox.Text.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedLat) && double.IsFinite(parsedLat);
+            bool lonOk = double.TryParse(_scheduleLonBox.Text.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedLon) && double.IsFinite(parsedLon);
+            if (!latOk || !lonOk)
+            {
+                if (showValidationErrors)
+                {
+                    MessageBox.Show(this, "Please enter valid numeric Latitude (-89 to 89) and Longitude (-180 to 180) values.", "Invalid Coordinates", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+            else
+            {
+                lat = parsedLat;
+                lon = parsedLon;
+            }
+        }
+        else
+        {
+            bool dayOk = ScheduleConfig.TryParseTimeString(_scheduleDayTimeBox.Text.Trim(), out TimeSpan parsedDay);
+            bool nightOk = ScheduleConfig.TryParseTimeString(_scheduleNightTimeBox.Text.Trim(), out TimeSpan parsedNight);
+            if (!dayOk || !nightOk)
+            {
+                if (showValidationErrors)
+                {
+                    MessageBox.Show(this, "Please enter valid 24-hour times in HH:mm format (e.g. 07:00 and 20:00).", "Invalid Time Format", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+            else
+            {
+                dayTime = $"{parsedDay.Hours:00}:{parsedDay.Minutes:00}";
+                nightTime = $"{parsedNight.Hours:00}:{parsedNight.Minutes:00}";
+            }
         }
 
         _config.Schedule = new ScheduleConfig
         {
             Enabled = _scheduleEnableCheck.Checked,
-            UseSunriseSunset = _scheduleSolarRadio.Checked,
+            UseSunriseSunset = useSolar,
             DayPresetName = _scheduleDayPresetCombo.SelectedItem?.ToString() ?? "Balanced Desktop",
             NightPresetName = _scheduleNightPresetCombo.SelectedItem?.ToString() ?? "Night Warm",
-            DayStartTime = ScheduleConfig.NormalizeTimeString(_scheduleDayTimeBox.Text.Trim(), "07:00"),
-            NightStartTime = ScheduleConfig.NormalizeTimeString(_scheduleNightTimeBox.Text.Trim(), "20:00"),
+            DayStartTime = dayTime,
+            NightStartTime = nightTime,
             Latitude = lat,
             Longitude = lon,
             FadeDurationMinutes = (int)_scheduleFadeMinUpDown.Value
@@ -883,7 +1053,7 @@ public sealed partial class MainForm
         };
         _hotkeysEnableCheck.CheckedChanged += (_, _) =>
         {
-            if (_suppressUiEvents) return;
+            if (IsSuppressingUiEvents) return;
             _config.Hotkeys.Enabled = _hotkeysEnableCheck.Checked;
             RegisterGlobalHotkeys();
             ScheduleConfigSave();
@@ -928,6 +1098,30 @@ public sealed partial class MainForm
         tab.Controls.AddRange([header, _hotkeysEnableCheck, resetHkBtn, _hotkeyStatusLabel]);
     }
 
+    private string? FindConflictingHotkeyAction(string currentActionName, HotkeyBinding candidate)
+    {
+        (string Name, HotkeyBinding Binding)[] all =
+        [
+            ("Toggle Effect ON/OFF", _config.Hotkeys.ToggleEffect),
+            ("Cycle Starred Presets", _config.Hotkeys.CycleStarredPreset),
+            ("Brightness +5%", _config.Hotkeys.BrightnessUp),
+            ("Brightness -5%", _config.Hotkeys.BrightnessDown),
+            ("Color Temp Warmer", _config.Hotkeys.TempWarmer),
+            ("Color Temp Cooler", _config.Hotkeys.TempCooler)
+        ];
+
+        foreach ((string name, HotkeyBinding existing) in all)
+        {
+            if (!string.Equals(name, currentActionName, StringComparison.OrdinalIgnoreCase) &&
+                candidate.SameShortcutAs(existing))
+            {
+                return name;
+            }
+        }
+
+        return null;
+    }
+
     private Label AddHotkeyRow(
         Panel parent,
         string actionName,
@@ -957,7 +1151,7 @@ public sealed partial class MainForm
         editBtn.Font = _fontSmall;
         editBtn.Click += (_, _) =>
         {
-            using var dlg = new HotkeyCaptureDialog(actionName, getter());
+            using var dlg = new HotkeyCaptureDialog(actionName, getter(), candidate => FindConflictingHotkeyAction(actionName, candidate));
             if (dlg.ShowDialog(this) == DialogResult.OK)
             {
                 setter(dlg.ResultBinding);
@@ -1007,6 +1201,7 @@ public sealed partial class MainForm
         _scheduleLatBox.Text = _config.Schedule.Latitude.ToString("0.####", CultureInfo.InvariantCulture);
         _scheduleLonBox.Text = _config.Schedule.Longitude.ToString("0.####", CultureInfo.InvariantCulture);
         _scheduleFadeMinUpDown.Value = Math.Clamp(_config.Schedule.FadeDurationMinutes, 1, 60);
+        UpdateScheduleControlStates();
         RefreshSchedulePresetDropdowns();
         if (_config.Schedule.Enabled)
         {

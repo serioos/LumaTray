@@ -15,6 +15,8 @@ internal sealed class SliderRow
     private readonly Func<int, string> _formatter;
     private readonly Func<string, int?> _parser;
     private readonly Action _onReset;
+    private readonly ToolTip? _toolTip;
+    private readonly string _labelText;
     private TextBox? _inlineEditor;
     private bool _committing;
 
@@ -55,9 +57,11 @@ internal sealed class SliderRow
         ToolTip? toolTip = null)
     {
         _parent = parent;
+        _labelText = labelText;
         _formatter = formatter;
         _parser = parser;
         _onReset = onReset;
+        _toolTip = toolTip;
 
         int sliderX = 14 + labelWidth;
         int valueX = sliderX + sliderWidth + 2;
@@ -70,7 +74,13 @@ internal sealed class SliderRow
             ForeColor = ThemeColors.TextPrimary,
             Cursor = Cursors.Hand
         };
-        NameLabel.DoubleClick += (_, _) => _onReset();
+        NameLabel.DoubleClick += (_, _) =>
+        {
+            if (Slider.Enabled)
+            {
+                _onReset();
+            }
+        };
 
         Slider = new TrackBar
         {
@@ -83,7 +93,11 @@ internal sealed class SliderRow
             TickStyle = TickStyle.None,
             BackColor = ThemeColors.BgCard
         };
-        Slider.ValueChanged += onValueChanged;
+        Slider.ValueChanged += (s, e) =>
+        {
+            RefreshValueText();
+            onValueChanged(s, e);
+        };
 
         ValueLabel = new Label
         {
@@ -107,8 +121,42 @@ internal sealed class SliderRow
         RefreshValueText();
     }
 
+    public void SetEnabled(bool enabled, string? disabledReason = null)
+    {
+        if (!enabled)
+        {
+            CancelInlineEdit();
+        }
+
+        Slider.Enabled = enabled;
+        NameLabel.ForeColor = enabled ? ThemeColors.TextPrimary : ThemeColors.TextSecondary;
+        NameLabel.Cursor = enabled ? Cursors.Hand : Cursors.Default;
+        ValueLabel.Cursor = enabled ? Cursors.IBeam : Cursors.Default;
+
+        if (_toolTip is not null)
+        {
+            if (enabled)
+            {
+                _toolTip.SetToolTip(NameLabel, $"Double-click to reset {_labelText}");
+                _toolTip.SetToolTip(ValueLabel, $"Click to type an exact {_labelText} value");
+                _toolTip.SetToolTip(Slider, string.Empty);
+            }
+            else if (!string.IsNullOrWhiteSpace(disabledReason))
+            {
+                _toolTip.SetToolTip(NameLabel, disabledReason);
+                _toolTip.SetToolTip(ValueLabel, disabledReason);
+                _toolTip.SetToolTip(Slider, disabledReason);
+            }
+        }
+    }
+
     public void RefreshValueText()
     {
+        if (ValueLabel.IsDisposed)
+        {
+            return;
+        }
+
         string text = _formatter(Slider.Value);
         if (ValueLabel.Text != text)
         {
@@ -116,9 +164,14 @@ internal sealed class SliderRow
         }
     }
 
+    public void CancelInlineEdit()
+    {
+        CommitInlineEdit(apply: false);
+    }
+
     public void BeginInlineEdit()
     {
-        if (!Slider.Enabled || _inlineEditor is not null)
+        if (!Slider.Enabled || _inlineEditor is not null || _parent.IsDisposed)
         {
             return;
         }
@@ -172,12 +225,21 @@ internal sealed class SliderRow
 
         try
         {
-            string rawText = box.Text.Trim();
-            _parent.Controls.Remove(box);
-            box.Dispose();
-            ValueLabel.Visible = true;
+            string rawText = box.IsDisposed ? string.Empty : box.Text.Trim();
+            if (!_parent.IsDisposed)
+            {
+                _parent.Controls.Remove(box);
+            }
+            if (!box.IsDisposed)
+            {
+                box.Dispose();
+            }
+            if (!ValueLabel.IsDisposed)
+            {
+                ValueLabel.Visible = true;
+            }
 
-            if (apply && !string.IsNullOrWhiteSpace(rawText))
+            if (apply && !Slider.IsDisposed && !string.IsNullOrWhiteSpace(rawText))
             {
                 int? parsed = _parser(rawText);
                 if (parsed.HasValue)
@@ -222,8 +284,8 @@ internal sealed class SliderRow
         string cleaned = StripUnitsForEdit(raw).Replace(',', '.').Replace('/', '.');
         if (double.TryParse(cleaned, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && double.IsFinite(d))
         {
-            // Allow typing either 1.20 or 120
-            if (d > 10.0)
+            // Allow typing either 1.20 or 120 (threshold at 50 matches MinGamma * 100)
+            if (d >= 50.0)
             {
                 return (int)Math.Round(d);
             }

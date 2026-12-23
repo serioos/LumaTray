@@ -17,6 +17,7 @@ public sealed class PresetNameDialog : Form
 
     public PresetNameDialog(string initialName = "", string initialDescription = "")
     {
+        AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = "Save Custom Preset";
         FormBorderStyle = FormBorderStyle.FixedDialog;

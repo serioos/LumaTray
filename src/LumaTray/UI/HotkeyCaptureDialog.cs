@@ -15,6 +15,7 @@ public sealed class HotkeyCaptureDialog : Form
     private readonly CheckBox _shiftCheck;
     private readonly CheckBox _winCheck;
     private readonly TextBox _keyBox;
+    private readonly Func<HotkeyBinding, string?>? _conflictChecker;
     private Keys _capturedKey;
 
     public HotkeyBinding ResultBinding => new()
@@ -23,11 +24,17 @@ public sealed class HotkeyCaptureDialog : Form
         Alt = _altCheck.Checked,
         Shift = _shiftCheck.Checked,
         Win = _winCheck.Checked,
-        Key = _capturedKey
+        Key = _capturedKey & Keys.KeyCode
     };
 
-    public HotkeyCaptureDialog(string actionLabel, HotkeyBinding current)
+    public HotkeyCaptureDialog(
+        string actionLabel,
+        HotkeyBinding current,
+        Func<HotkeyBinding, string?>? conflictChecker = null)
     {
+        _conflictChecker = conflictChecker;
+
+        AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = $"Edit Hotkey — {actionLabel}";
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -41,7 +48,7 @@ public sealed class HotkeyCaptureDialog : Form
         Font = _dialogFont;
         ClientSize = new Size(340, 178);
 
-        _capturedKey = current.Key;
+        _capturedKey = current.Key & Keys.KeyCode;
 
         var modLabel = new Label
         {
@@ -58,7 +65,7 @@ public sealed class HotkeyCaptureDialog : Form
 
         var keyLabel = new Label
         {
-            Text = "Key (click box and press desired key)",
+            Text = "Key (click box and press desired key or combo)",
             Location = new Point(16, 72),
             AutoSize = true,
             ForeColor = ThemeColors.TextLabel
@@ -73,18 +80,6 @@ public sealed class HotkeyCaptureDialog : Form
             BackColor = ThemeColors.BgInput,
             ForeColor = ThemeColors.TextPrimary,
             BorderStyle = BorderStyle.FixedSingle
-        };
-        _keyBox.KeyDown += (_, e) =>
-        {
-            e.SuppressKeyPress = true;
-            Keys k = e.KeyCode;
-            if (k is Keys.ControlKey or Keys.Menu or Keys.ShiftKey or Keys.LWin or Keys.RWin)
-            {
-                return;
-            }
-
-            _capturedKey = k;
-            _keyBox.Text = k.ToString();
         };
 
         var clearBtn = new Button
@@ -118,10 +113,22 @@ public sealed class HotkeyCaptureDialog : Form
         saveBtn.FlatAppearance.BorderSize = 0;
         saveBtn.Click += (_, _) =>
         {
-            if (_capturedKey != Keys.None && !_ctrlCheck.Checked && !_altCheck.Checked && !_shiftCheck.Checked && !_winCheck.Checked)
+            HotkeyBinding candidate = ResultBinding;
+            if (candidate.Key != Keys.None && !candidate.IsValid)
             {
                 MessageBox.Show(this, "Global hotkeys require at least one modifier (Ctrl, Alt, Shift, or Win).", "LumaTray", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 DialogResult = DialogResult.None;
+                return;
+            }
+
+            if (candidate.IsValid && _conflictChecker is not null)
+            {
+                string? conflict = _conflictChecker(candidate);
+                if (!string.IsNullOrWhiteSpace(conflict))
+                {
+                    MessageBox.Show(this, $"This shortcut is already assigned to \"{conflict}\". Please choose a different combination.", "Duplicate Hotkey", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    DialogResult = DialogResult.None;
+                }
             }
         };
 
@@ -142,6 +149,38 @@ public sealed class HotkeyCaptureDialog : Form
         CancelButton = cancelBtn;
 
         Controls.AddRange([modLabel, _ctrlCheck, _altCheck, _shiftCheck, _winCheck, keyLabel, _keyBox, clearBtn, saveBtn, cancelBtn]);
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (_keyBox.Focused)
+        {
+            Keys keyCode = keyData & Keys.KeyCode;
+            if (keyCode is Keys.ControlKey or Keys.Menu or Keys.ShiftKey or Keys.LWin or Keys.RWin)
+            {
+                return true;
+            }
+
+            // Allow Escape without modifiers to clear focus / let user press Cancel
+            if (keyCode == Keys.Escape && (keyData & Keys.Modifiers) == Keys.None)
+            {
+                return base.ProcessCmdKey(ref msg, keyData);
+            }
+
+            // Sync modifier checkboxes automatically when user presses a combo in the box
+            if ((keyData & Keys.Modifiers) != Keys.None)
+            {
+                _ctrlCheck.Checked = (keyData & Keys.Control) != 0;
+                _altCheck.Checked = (keyData & Keys.Alt) != 0;
+                _shiftCheck.Checked = (keyData & Keys.Shift) != 0;
+            }
+
+            _capturedKey = keyCode;
+            _keyBox.Text = keyCode.ToString();
+            return true;
+        }
+
+        return base.ProcessCmdKey(ref msg, keyData);
     }
 
     protected override void OnHandleCreated(EventArgs e)

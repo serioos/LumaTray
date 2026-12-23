@@ -38,6 +38,7 @@ public sealed partial class MainForm : Form
     private readonly StorageService _storageService;
     private readonly HardwareBrightnessService _hardwareBrightnessService;
     private readonly TrayWheelHookService _trayWheelHook;
+    private readonly ForegroundWindowWatcher _foregroundWatcher;
     private readonly IReadOnlyList<ColorPreset> _builtInPresets;
     private readonly List<ColorPreset> _customPresets;
     private readonly AppConfig _config;
@@ -68,6 +69,7 @@ public sealed partial class MainForm : Form
     // Smooth fade transition state
     private ColorSettings? _fadeFromSettings;
     private ColorSettings? _fadeToSettings;
+    private ColorSettings _currentDisplayedSettings = ColorSettings.Neutral();
     private bool _fadeTargetEnabled;
     private long _fadeStartTick;
     private int _fadeDurationMs;
@@ -84,6 +86,7 @@ public sealed partial class MainForm : Form
     private AppProfileRule? _activeAutoRule;
     private ColorSettings? _preAutoProfileSettings;
     private string? _preAutoProfilePreset;
+    private string? _preAutoProfileDisplayId;
     private bool _preAutoProfileEnabled;
 
     // Schedule runtime state
@@ -130,7 +133,28 @@ public sealed partial class MainForm : Form
     private string? _editableCustomPresetName;
     private bool _allowVisible;
     private bool _isExiting;
-    private bool _suppressUiEvents;
+    private int _suppressUiEventsCount;
+
+    private bool IsSuppressingUiEvents => _suppressUiEventsCount > 0;
+
+    private IDisposable SuppressUiEvents()
+    {
+        _suppressUiEventsCount++;
+        return new SuppressScope(this);
+    }
+
+    private sealed class SuppressScope(MainForm owner) : IDisposable
+    {
+        private bool _disposed;
+        public void Dispose()
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                owner._suppressUiEventsCount = Math.Max(0, owner._suppressUiEventsCount - 1);
+            }
+        }
+    }
 
     public MainForm(
         DisplayColorService displayService,
@@ -141,6 +165,8 @@ public sealed partial class MainForm : Form
         _storageService = storageService;
         _hardwareBrightnessService = new HardwareBrightnessService();
         _trayWheelHook = new TrayWheelHookService();
+        _foregroundWatcher = new ForegroundWindowWatcher();
+        _foregroundWatcher.ForegroundWindowChanged += () => SafeInvokeOnUiThread(PollForegroundAppAutoProfile);
 
         _builtInPresets = ColorPreset.CreateBuiltInPresets();
         _customPresets = _storageService.LoadCustomPresets();
@@ -180,6 +206,7 @@ public sealed partial class MainForm : Form
         {
             _displayChangeDebounceTimer.Stop();
             if (IsDisposed || Disposing) return;
+            _hardwareBrightnessService.InvalidateCache();
             _displayService.OnDisplayTopologyChanged();
             RefreshDisplaySelector();
             RefreshHardwareBrightnessAsync();
@@ -200,13 +227,15 @@ public sealed partial class MainForm : Form
         {
             _sessionUnlockTimer.Stop();
             if (IsDisposed || Disposing) return;
-            _displayService.ReapplyCurrentState(includeGamma: false);
+            _displayService.ReapplyCurrentState(includeGamma: true);
             UpdateStatusAndTrayText();
         };
 
         bool startHidden = startMinimizedArg || _config.StartMinimized;
         _allowVisible = !startHidden;
 
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = _fontRegular;
         Text = "LumaTray";
@@ -247,7 +276,7 @@ public sealed partial class MainForm : Form
         _compareButton.MouseUp += (_, _) => EndRawCompare();
         _compareButton.MouseLeave += (_, _) => EndRawCompare();
         _compareButton.LostFocus += (_, _) => EndRawCompare();
-        _toolTip.SetToolTip(_compareButton, "Hold to temporarily preview raw display (or hold Alt / Space)");
+        _toolTip.SetToolTip(_compareButton, "Hold to temporarily preview raw display (or hold Space while adjusting sliders)");
 
         _toggleEffectButton = CreateFlatButton("Effect: ON", new Point(316, 16), new Size(106, 32), ThemeColors.AccentGreen);
         _toggleEffectButton.Font = _fontBold9;
@@ -477,6 +506,8 @@ public sealed partial class MainForm : Form
         // Build Right-Side Collapsible Advanced Drawer (MainForm.AdvancedDrawer.cs)
         BuildAdvancedDrawer();
         ApplyDrawerExpansionState(reposition: false);
+        ResumeLayout(false);
+        PerformLayout();
 
         // System Tray Menu & Icon
         _trayMenu = new ContextMenuStrip
@@ -546,7 +577,7 @@ public sealed partial class MainForm : Form
             ContextMenuStrip = _trayMenu,
             Visible = true
         };
-        _trayIcon.MouseMove += (_, _) => _trayWheelHook.RecordTrayHover(Cursor.Position);
+        _trayIcon.MouseMove += (_, _) => _trayWheelHook.RecordTrayHover(Cursor.Position, DeviceDpi / 96f);
         _trayIcon.MouseClick += (_, e) =>
         {
             if (e.Button == MouseButtons.Left)
@@ -562,41 +593,56 @@ public sealed partial class MainForm : Form
             }
         };
 
+        // Always post asynchronously from WH_MOUSE_LL so we never block the low-level mouse hook
         _trayWheelHook.TrayWheelScrolled += deltaSteps =>
         {
-            SafeInvokeOnUiThread(() => NudgeBrightness(deltaSteps * 2));
+            if (IsDisposed || Disposing || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (!IsDisposed && !Disposing)
+                    {
+                        NudgeBrightness(deltaSteps * 2);
+                    }
+                });
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
         };
 
         // Load saved state into UI and apply to display
-        _suppressUiEvents = true;
-        _startWithWindowsCheck.Checked = StartupService.IsStartWithWindowsEnabled();
-        _startMinimizedCheck.Checked = _config.StartMinimized;
-
-        RefreshDisplaySelector();
-        ColorSettings initialSettings = GetActiveTargetSettings();
-        LoadSettingsIntoSliders(initialSettings);
-
-        ColorPreset? savedCustomTarget = FindCustomPreset(_config.ActivePresetName);
-        _editableCustomPresetName = savedCustomTarget?.Name;
-
-        RefreshPresetLists(_config.ActivePresetName);
-        if (_presetCombo.SelectedItem is PresetListItem startupItem &&
-            !startupItem.Preset.Settings.ValueEquals(initialSettings))
+        using (SuppressUiEvents())
         {
-            _presetCombo.SelectedIndex = -1;
-            _config.ActivePresetName = null;
-            UpdatePresetSelectionMetadata();
-            UpdateTrayPresetCheckmarks();
-        }
-        else if (_presetCombo.SelectedIndex == -1)
-        {
-            _config.ActivePresetName = null;
-        }
+            _startWithWindowsCheck.Checked = StartupService.IsStartWithWindowsEnabled();
+            _startMinimizedCheck.Checked = _config.StartMinimized;
 
-        LoadAdvancedDrawerStateFromConfig();
-        UpdateToggleVisuals();
-        SyncTrayWheelState();
-        _suppressUiEvents = false;
+            RefreshDisplaySelector();
+            ColorSettings initialSettings = GetActiveTargetSettings();
+            LoadSettingsIntoSliders(initialSettings);
+
+            ColorPreset? savedCustomTarget = FindCustomPreset(_config.ActivePresetName);
+            _editableCustomPresetName = savedCustomTarget?.Name;
+
+            RefreshPresetLists(_config.ActivePresetName);
+            if (_presetCombo.SelectedItem is PresetListItem startupItem &&
+                !startupItem.Preset.Settings.ValueEquals(initialSettings))
+            {
+                _presetCombo.SelectedIndex = -1;
+                _config.ActivePresetName = null;
+                UpdatePresetSelectionMetadata();
+                UpdateTrayPresetCheckmarks();
+            }
+            else if (_presetCombo.SelectedIndex == -1)
+            {
+                _config.ActivePresetName = null;
+            }
+
+            LoadAdvancedDrawerStateFromConfig();
+            UpdatePerDisplayControlAvailability();
+            UpdateToggleVisuals();
+            SyncTrayWheelState();
+        }
 
         PositionNearTray(nearCursor: false);
         ApplyCurrentSettings();
@@ -604,7 +650,7 @@ public sealed partial class MainForm : Form
 
         if (_config.AutoProfilesEnabled)
         {
-            _autoProfileTimer.Start();
+            StartAutoProfileMonitoring();
         }
         if (_config.Schedule.Enabled)
         {
@@ -625,6 +671,12 @@ public sealed partial class MainForm : Form
         NativeMethods.DwmSetWindowAttribute(Handle, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, Marshal.SizeOf<int>());
         int round = NativeMethods.DWMWCP_ROUND;
         NativeMethods.DwmSetWindowAttribute(Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref round, Marshal.SizeOf<int>());
+
+        if (Program.ShowWindowMessage != 0)
+        {
+            NativeMethods.ChangeWindowMessageFilterEx(Handle, Program.ShowWindowMessage, NativeMethods.MSGFLT_ALLOW, IntPtr.Zero);
+        }
+
         RegisterGlobalHotkeys();
     }
 
@@ -653,23 +705,20 @@ public sealed partial class MainForm : Form
     protected override void OnKeyDown(KeyEventArgs e)
     {
         if (!_compareKeyHeld &&
-            (e.KeyCode == Keys.Space || e.KeyCode == Keys.Menu) &&
-            ActiveControl is not TextBox and not ComboBox and not NumericUpDown)
+            e.KeyCode == Keys.Space &&
+            ActiveControl is not TextBox and not ComboBox and not NumericUpDown and not ButtonBase)
         {
             _compareKeyHeld = true;
             BeginRawCompare();
-            if (e.KeyCode == Keys.Space)
-            {
-                e.Handled = true;
-                e.SuppressKeyPress = true;
-            }
+            e.Handled = true;
+            e.SuppressKeyPress = true;
         }
         base.OnKeyDown(e);
     }
 
     protected override void OnKeyUp(KeyEventArgs e)
     {
-        if (_compareKeyHeld && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Menu))
+        if (_compareKeyHeld && e.KeyCode == Keys.Space)
         {
             _compareKeyHeld = false;
             EndRawCompare();
@@ -686,7 +735,7 @@ public sealed partial class MainForm : Form
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == Program.ShowWindowMessage && Program.ShowWindowMessage != 0)
+        if (Program.ShowWindowMessage != 0 && m.Msg == unchecked((int)Program.ShowWindowMessage))
         {
             ShowFromTray(nearCursor: false);
             return;
@@ -703,14 +752,18 @@ public sealed partial class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (!_isExiting && e.CloseReason == CloseReason.UserClosing)
+        if (!_isExiting && !Program.IsCrashExiting && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
             HideToTray();
             return;
         }
 
-        FlushPendingDisplayApply();
+        CancelAllInlineSliderEdits();
+        if (!Program.IsCrashExiting)
+        {
+            FlushPendingDisplayApply();
+        }
         FlushPendingConfigSave();
         base.OnFormClosing(e);
     }
@@ -726,6 +779,7 @@ public sealed partial class MainForm : Form
 
             UnregisterGlobalHotkeys();
             _trayWheelHook.Dispose();
+            _foregroundWatcher.Dispose();
 
             _saveDebounceTimer.Stop();
             _saveDebounceTimer.Dispose();
@@ -810,7 +864,10 @@ public sealed partial class MainForm : Form
     // -------------------------------------------------------------------------
     private void StartSmoothTransition(ColorSettings from, ColorSettings to, bool targetEnabled)
     {
+        bool wasFading = _fadeTimer.Enabled;
         _fadeTimer.Stop();
+        ColorSettings effectiveFrom = wasFading ? _currentDisplayedSettings.Clamped() : from.Clamped();
+
         if (!_config.SmoothFadeEnabled || _isComparingRaw)
         {
             ApplySettingsToDisplayService(to, targetEnabled, forceReapply: false);
@@ -818,7 +875,7 @@ public sealed partial class MainForm : Form
             return;
         }
 
-        _fadeFromSettings = from.Clamped();
+        _fadeFromSettings = effectiveFrom;
         _fadeToSettings = to.Clamped();
         _fadeTargetEnabled = targetEnabled;
         _fadeDurationMs = Math.Clamp(_config.SmoothFadeMs, 50, 1000);
@@ -885,71 +942,103 @@ public sealed partial class MainForm : Form
         }
     }
 
+    private void UpdatePerDisplayControlAvailability()
+    {
+        bool matrixAvailable = !IsPerDisplayMode;
+        const string reason = "Only available in 'All Displays (Synced)' mode (per-monitor LUTs support Gamma, Temp, Tint, RGB Gain, Contrast, Black Level, and Brightness)";
+
+        _saturationRow.SetEnabled(matrixAvailable, reason);
+        _hueRow.SetEnabled(matrixAvailable, reason);
+        _vibranceRow.SetEnabled(matrixAvailable, reason);
+        _grayscaleRow.SetEnabled(matrixAvailable, reason);
+
+        _colorVisionCombo.Enabled = matrixAvailable;
+        _cvdLabel.ForeColor = matrixAvailable ? ThemeColors.TextPrimary : ThemeColors.TextSecondary;
+        _toolTip.SetToolTip(_colorVisionCombo, matrixAvailable ? string.Empty : reason);
+        _toolTip.SetToolTip(_cvdLabel, matrixAvailable ? string.Empty : reason);
+    }
+
     private void RefreshDisplaySelector()
     {
-        bool prevSuppress = _suppressUiEvents;
-        _suppressUiEvents = true;
-
-        _activeDisplays = _displayService.GetActiveDisplays(refresh: true).ToList();
-
-        _displayCombo.BeginUpdate();
-        try
+        using (SuppressUiEvents())
         {
-            _displayCombo.Items.Clear();
-            _displayCombo.Items.Add(new DisplayTargetItem(AppConfig.AllDisplaysTarget, "All Displays (Synced)"));
+            _activeDisplays = _displayService.GetActiveDisplays(refresh: true).ToList();
 
-            foreach (DisplayInfo d in _activeDisplays)
+            _displayCombo.BeginUpdate();
+            try
             {
-                _displayCombo.Items.Add(new DisplayTargetItem(d.DeviceName, d.FriendlyName));
+                _displayCombo.Items.Clear();
+                _displayCombo.Items.Add(new DisplayTargetItem(AppConfig.AllDisplaysTarget, "All Displays (Synced)"));
+
+                foreach (DisplayInfo d in _activeDisplays)
+                {
+                    _displayCombo.Items.Add(new DisplayTargetItem(d.DeviceName, d.FriendlyName));
+                }
+
+                int matchIndex = 0;
+                for (int i = 0; i < _displayCombo.Items.Count; i++)
+                {
+                    if (_displayCombo.Items[i] is DisplayTargetItem item &&
+                        string.Equals(item.DisplayId, _config.SelectedDisplayId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchIndex = i;
+                        break;
+                    }
+                }
+
+                _displayCombo.SelectedIndex = matchIndex;
+                if (_displayCombo.SelectedItem is DisplayTargetItem selected)
+                {
+                    _config.SelectedDisplayId = selected.DisplayId;
+                }
+            }
+            finally
+            {
+                _displayCombo.EndUpdate();
             }
 
-            int matchIndex = 0;
-            for (int i = 0; i < _displayCombo.Items.Count; i++)
+            // Rebuild tray display submenu with Tag = displayId
+            foreach (ToolStripItem old in _trayDisplayMenu.DropDownItems.Cast<ToolStripItem>().ToArray())
             {
-                if (_displayCombo.Items[i] is DisplayTargetItem item &&
-                    string.Equals(item.DisplayId, _config.SelectedDisplayId, StringComparison.OrdinalIgnoreCase))
+                old.Dispose();
+            }
+            _trayDisplayMenu.DropDownItems.Clear();
+
+            foreach (object obj in _displayCombo.Items)
+            {
+                if (obj is DisplayTargetItem target)
                 {
-                    matchIndex = i;
-                    break;
+                    string id = target.DisplayId;
+                    var item = new ToolStripMenuItem(target.Label.Replace("&", "&&"))
+                    {
+                        Tag = id,
+                        Checked = string.Equals(id, _config.SelectedDisplayId, StringComparison.OrdinalIgnoreCase),
+                        ForeColor = ThemeColors.TextPrimary
+                    };
+                    item.Click += (_, _) => SelectDisplayTarget(id);
+                    _trayDisplayMenu.DropDownItems.Add(item);
                 }
             }
 
-            _displayCombo.SelectedIndex = matchIndex;
-            if (_displayCombo.SelectedItem is DisplayTargetItem selected)
-            {
-                _config.SelectedDisplayId = selected.DisplayId;
-            }
+            _syncDisplaysButton.Enabled = IsPerDisplayMode;
+            _syncDisplaysButton.BackColor = IsPerDisplayMode ? ThemeColors.AccentBlue : ThemeColors.BgInput;
+            UpdatePerDisplayControlAvailability();
         }
-        finally
-        {
-            _displayCombo.EndUpdate();
-        }
+    }
 
-        // Rebuild tray display submenu
-        foreach (ToolStripItem old in _trayDisplayMenu.DropDownItems.Cast<ToolStripItem>().ToArray())
+    private void UpdateTrayDisplayCheckmarks()
+    {
+        foreach (ToolStripItem item in _trayDisplayMenu.DropDownItems)
         {
-            old.Dispose();
-        }
-        _trayDisplayMenu.DropDownItems.Clear();
-
-        foreach (object obj in _displayCombo.Items)
-        {
-            if (obj is DisplayTargetItem target)
+            if (item is ToolStripMenuItem mi && mi.Tag is string id)
             {
-                string id = target.DisplayId;
-                var item = new ToolStripMenuItem(target.Label)
+                bool shouldCheck = string.Equals(id, _config.SelectedDisplayId, StringComparison.OrdinalIgnoreCase);
+                if (mi.Checked != shouldCheck)
                 {
-                    Checked = string.Equals(id, _config.SelectedDisplayId, StringComparison.OrdinalIgnoreCase),
-                    ForeColor = ThemeColors.TextPrimary
-                };
-                item.Click += (_, _) => SelectDisplayTarget(id);
-                _trayDisplayMenu.DropDownItems.Add(item);
+                    mi.Checked = shouldCheck;
+                }
             }
         }
-
-        _syncDisplaysButton.Enabled = IsPerDisplayMode;
-        _syncDisplaysButton.BackColor = IsPerDisplayMode ? ThemeColors.AccentBlue : ThemeColors.BgInput;
-        _suppressUiEvents = prevSuppress;
     }
 
     private void SelectDisplayTarget(string displayId)
@@ -967,7 +1056,7 @@ public sealed partial class MainForm : Form
 
     private void OnDisplayTargetChanged(object? sender, EventArgs e)
     {
-        if (_suppressUiEvents || _displayCombo.SelectedItem is not DisplayTargetItem selected)
+        if (IsSuppressingUiEvents || _displayCombo.SelectedItem is not DisplayTargetItem selected)
         {
             return;
         }
@@ -975,20 +1064,15 @@ public sealed partial class MainForm : Form
         _config.SelectedDisplayId = selected.DisplayId;
         _syncDisplaysButton.Enabled = IsPerDisplayMode;
         _syncDisplaysButton.BackColor = IsPerDisplayMode ? ThemeColors.AccentBlue : ThemeColors.BgInput;
+        UpdatePerDisplayControlAvailability();
 
-        _suppressUiEvents = true;
-        LoadSettingsIntoSliders(GetActiveTargetSettings());
-        SyncPresetSelectionToCurrentSettings();
-        _suppressUiEvents = false;
-
-        foreach (ToolStripItem item in _trayDisplayMenu.DropDownItems)
+        using (SuppressUiEvents())
         {
-            if (item is ToolStripMenuItem mi)
-            {
-                mi.Checked = string.Equals(mi.Text, selected.Label, StringComparison.OrdinalIgnoreCase);
-            }
+            LoadSettingsIntoSliders(GetActiveTargetSettings());
+            SyncPresetSelectionToCurrentSettings();
         }
 
+        UpdateTrayDisplayCheckmarks();
         ApplyCurrentSettings(forceReapply: true);
         RefreshHardwareBrightnessAsync();
         ScheduleConfigSave();
@@ -1004,13 +1088,17 @@ public sealed partial class MainForm : Form
         }
         _config.SelectedDisplayId = AppConfig.AllDisplaysTarget;
 
-        _suppressUiEvents = true;
-        _displayCombo.SelectedIndex = 0;
-        _syncDisplaysButton.Enabled = false;
-        _syncDisplaysButton.BackColor = ThemeColors.BgInput;
-        _suppressUiEvents = false;
+        using (SuppressUiEvents())
+        {
+            _displayCombo.SelectedIndex = 0;
+            _syncDisplaysButton.Enabled = false;
+            _syncDisplaysButton.BackColor = ThemeColors.BgInput;
+            UpdatePerDisplayControlAvailability();
+        }
 
+        UpdateTrayDisplayCheckmarks();
         ApplyCurrentSettings(forceReapply: true);
+        RefreshHardwareBrightnessAsync();
         FlushPendingConfigSave(forceSave: true);
         UpdateStatusAndTrayText("Synced all displays to current settings");
     }
@@ -1033,7 +1121,7 @@ public sealed partial class MainForm : Form
         void TryReg(int id, HotkeyBinding b, string name)
         {
             if (!b.IsValid) return;
-            if (NativeMethods.RegisterHotKey(Handle, id, b.ToWin32Modifiers(), (uint)b.Key))
+            if (NativeMethods.RegisterHotKey(Handle, id, b.ToWin32Modifiers(), b.ToWin32VirtualKey()))
             {
                 registered++;
             }
@@ -1123,8 +1211,84 @@ public sealed partial class MainForm : Form
     }
 
     // -------------------------------------------------------------------------
-    // Per-App Auto-Profiles
+    // Per-App Auto-Profiles (Event-Driven WinEventHook with Timer Fallback)
     // -------------------------------------------------------------------------
+    private void StartAutoProfileMonitoring()
+    {
+        _lastForegroundExe = null;
+        if (_foregroundWatcher.Start())
+        {
+            _autoProfileTimer.Stop();
+            PollForegroundAppAutoProfile();
+        }
+        else
+        {
+            _autoProfileTimer.Start();
+        }
+    }
+
+    private void StopAutoProfileMonitoring(bool restorePrevious)
+    {
+        _foregroundWatcher.Stop();
+        _autoProfileTimer.Stop();
+        _lastForegroundExe = null;
+        if (restorePrevious)
+        {
+            RestorePreAutoProfileIfActive();
+        }
+        else
+        {
+            _activeAutoRule = null;
+        }
+    }
+
+    private void RestorePreAutoProfileIfActive()
+    {
+        if (_activeAutoRule is null)
+        {
+            return;
+        }
+
+        _activeAutoRule = null;
+        if (_preAutoProfileSettings is null)
+        {
+            return;
+        }
+
+        ColorSettings from = _config.EffectEnabled ? _currentDisplayedSettings.Clone() : ColorSettings.Neutral();
+        using (SuppressUiEvents())
+        {
+            if (!string.IsNullOrWhiteSpace(_preAutoProfileDisplayId) &&
+                string.Equals(_preAutoProfileDisplayId, _config.SelectedDisplayId, StringComparison.OrdinalIgnoreCase))
+            {
+                SetActiveTargetSettings(_preAutoProfileSettings);
+            }
+            else if (!string.IsNullOrWhiteSpace(_preAutoProfileDisplayId))
+            {
+                if (string.Equals(_preAutoProfileDisplayId, AppConfig.AllDisplaysTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    _config.CurrentSettings = _preAutoProfileSettings.Clamped();
+                }
+                else
+                {
+                    _config.PerDisplaySettings[_preAutoProfileDisplayId] = _preAutoProfileSettings.Clamped();
+                }
+            }
+
+            _config.ActivePresetName = _preAutoProfilePreset;
+            _config.EffectEnabled = _preAutoProfileEnabled;
+            LoadSettingsIntoSliders(GetActiveTargetSettings());
+            SyncPresetSelectionToCurrentSettings();
+            UpdateToggleVisuals();
+        }
+
+        _preAutoProfileSettings = null;
+        _preAutoProfilePreset = null;
+        _preAutoProfileDisplayId = null;
+
+        StartSmoothTransition(from, _config.EffectEnabled ? GetActiveTargetSettings() : ColorSettings.Neutral(), _config.EffectEnabled);
+    }
+
     private void PollForegroundAppAutoProfile()
     {
         if (!_config.AutoProfilesEnabled || _isComparingRaw || IsDisposed || Disposing)
@@ -1132,14 +1296,14 @@ public sealed partial class MainForm : Form
             return;
         }
 
-        string? exe = ForegroundAppService.GetForegroundProcessExeName();
-        if (string.IsNullOrWhiteSpace(exe))
+        (uint pid, string? exe) = ForegroundAppService.GetForegroundProcessInfo();
+        if (pid == 0 || string.IsNullOrWhiteSpace(exe))
         {
             return;
         }
 
-        // Ignore LumaTray itself so opening the UI doesn't flip the active profile
-        if (string.Equals(exe, "LumaTray.exe", StringComparison.OrdinalIgnoreCase))
+        // Ignore LumaTray itself by PID (works even if portable .exe is renamed)
+        if (pid == (uint)Environment.ProcessId)
         {
             return;
         }
@@ -1161,13 +1325,14 @@ public sealed partial class MainForm : Form
             {
                 _preAutoProfileSettings = GetActiveTargetSettings().Clone();
                 _preAutoProfilePreset = _config.ActivePresetName;
+                _preAutoProfileDisplayId = _config.SelectedDisplayId;
                 _preAutoProfileEnabled = _config.EffectEnabled;
             }
 
             _activeAutoRule = matched;
             if (matched.Action == AppProfileAction.BypassEffect)
             {
-                ColorSettings prev = GetActiveTargetSettings().Clone();
+                ColorSettings prev = _currentDisplayedSettings.Clone();
                 _config.EffectEnabled = false;
                 UpdateToggleVisuals();
                 StartSmoothTransition(prev, ColorSettings.Neutral(), targetEnabled: false);
@@ -1175,27 +1340,19 @@ public sealed partial class MainForm : Form
             }
             else if (!string.IsNullOrWhiteSpace(matched.PresetName))
             {
-                SelectPresetByName(matched.PresetName, saveConfig: false);
-                UpdateStatusAndTrayText($"Auto-Profile: {matched.PresetName} ({exe})");
+                if (SelectPresetByName(matched.PresetName, saveConfig: false))
+                {
+                    UpdateStatusAndTrayText($"Auto-Profile: {matched.PresetName} ({exe})");
+                }
+                else
+                {
+                    UpdateStatusAndTrayText($"Auto-Profile preset \"{matched.PresetName}\" not found ({exe})");
+                }
             }
         }
         else if (_activeAutoRule is not null)
         {
-            _activeAutoRule = null;
-            if (_preAutoProfileSettings is not null)
-            {
-                ColorSettings from = _config.EffectEnabled ? GetActiveTargetSettings().Clone() : ColorSettings.Neutral();
-                _suppressUiEvents = true;
-                SetActiveTargetSettings(_preAutoProfileSettings);
-                _config.ActivePresetName = _preAutoProfilePreset;
-                _config.EffectEnabled = _preAutoProfileEnabled;
-                LoadSettingsIntoSliders(GetActiveTargetSettings());
-                SyncPresetSelectionToCurrentSettings();
-                UpdateToggleVisuals();
-                _suppressUiEvents = false;
-
-                StartSmoothTransition(from, _config.EffectEnabled ? GetActiveTargetSettings() : ColorSettings.Neutral(), _config.EffectEnabled);
-            }
+            RestorePreAutoProfileIfActive();
         }
     }
 
@@ -1210,6 +1367,12 @@ public sealed partial class MainForm : Form
         }
 
         SolarCalculator.ScheduleEvaluation eval = SolarCalculator.Evaluate(_config.Schedule, DateTime.Now);
+        if (!_config.EffectEnabled)
+        {
+            UpdateScheduleLiveLabel($"{eval.Summary} (Paused: Effect OFF)");
+            return;
+        }
+
         UpdateScheduleLiveLabel(eval.Summary);
 
         // Increase tick precision during active fade transitions
@@ -1235,16 +1398,16 @@ public sealed partial class MainForm : Form
 
         ColorSettings blended = ColorSettings.Lerp(daySettings, nightSettings, eval.NightWeight);
 
-        _suppressUiEvents = true;
-        SetActiveTargetSettings(blended);
-        _config.EffectEnabled = true;
-        _config.ActivePresetName = eval.IsInTransition
-            ? null
-            : (eval.NightWeight >= 0.5 ? nightPreset?.Name : dayPreset?.Name);
-        LoadSettingsIntoSliders(blended);
-        SyncPresetSelectionToCurrentSettings();
-        UpdateToggleVisuals();
-        _suppressUiEvents = false;
+        using (SuppressUiEvents())
+        {
+            SetActiveTargetSettings(blended);
+            _config.ActivePresetName = eval.IsInTransition
+                ? null
+                : (eval.NightWeight >= 0.5 ? nightPreset?.Name : dayPreset?.Name);
+            LoadSettingsIntoSliders(blended);
+            SyncPresetSelectionToCurrentSettings();
+            UpdateToggleVisuals();
+        }
 
         ApplyCurrentSettings();
     }
@@ -1343,6 +1506,7 @@ public sealed partial class MainForm : Form
 
     private void HideToTray()
     {
+        CancelAllInlineSliderEdits();
         FlushPendingDisplayApply();
         FlushPendingConfigSave();
         Hide();
@@ -1408,9 +1572,59 @@ public sealed partial class MainForm : Form
         _saveDebounceTimer.Stop();
         if (forceSave || _hasPendingConfigSave)
         {
-            _hasPendingConfigSave = false;
-            _storageService.SaveConfig(_config);
+            AppConfig toSave = BuildConfigSnapshotForPersistence();
+            if (_storageService.SaveConfig(toSave))
+            {
+                _hasPendingConfigSave = false;
+            }
         }
+    }
+
+    /// <summary>
+    /// Ensures temporary Per-App Auto-Profile overrides are never persisted over the user's real baseline settings.
+    /// </summary>
+    private AppConfig BuildConfigSnapshotForPersistence()
+    {
+        if (_activeAutoRule is null || _preAutoProfileSettings is null)
+        {
+            return _config;
+        }
+
+        var perDisplayCopy = new Dictionary<string, ColorSettings>(_config.PerDisplaySettings.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, ColorSettings> kvp in _config.PerDisplaySettings)
+        {
+            perDisplayCopy[kvp.Key] = kvp.Value.Clone();
+        }
+
+        ColorSettings currentCopy = _config.CurrentSettings.Clone();
+        if (string.IsNullOrWhiteSpace(_preAutoProfileDisplayId) ||
+            string.Equals(_preAutoProfileDisplayId, AppConfig.AllDisplaysTarget, StringComparison.OrdinalIgnoreCase))
+        {
+            currentCopy = _preAutoProfileSettings.Clone();
+        }
+        else
+        {
+            perDisplayCopy[_preAutoProfileDisplayId] = _preAutoProfileSettings.Clone();
+        }
+
+        return new AppConfig
+        {
+            EffectEnabled = _preAutoProfileEnabled,
+            StartMinimized = _config.StartMinimized,
+            ActivePresetName = _preAutoProfilePreset,
+            CurrentSettings = currentCopy,
+            SelectedDisplayId = _config.SelectedDisplayId,
+            PerDisplaySettings = perDisplayCopy,
+            SmoothFadeEnabled = _config.SmoothFadeEnabled,
+            SmoothFadeMs = _config.SmoothFadeMs,
+            TrayWheelBrightnessEnabled = _config.TrayWheelBrightnessEnabled,
+            AdvancedDrawerExpanded = _config.AdvancedDrawerExpanded,
+            StarredBuiltInPresets = _config.StarredBuiltInPresets,
+            AutoProfilesEnabled = _config.AutoProfilesEnabled,
+            AppProfiles = _config.AppProfiles,
+            Schedule = _config.Schedule,
+            Hotkeys = _config.Hotkeys
+        };
     }
 
     // -------------------------------------------------------------------------
@@ -1451,7 +1665,8 @@ public sealed partial class MainForm : Form
         {
             try
             {
-                _storageService.SaveCustomPresets(_customPresets);
+                List<ColorPreset> saved = _storageService.SaveCustomPresets(_customPresets);
+                ReplaceCustomPresetsList(saved);
             }
             catch
             {
@@ -1468,69 +1683,73 @@ public sealed partial class MainForm : Form
         return _customPresets.FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
     }
 
+    private void ReplaceCustomPresetsList(List<ColorPreset> updated)
+    {
+        _customPresets.Clear();
+        _customPresets.AddRange(updated);
+    }
+
     private void RefreshPresetLists(string? selectName)
     {
-        bool prevSuppress = _suppressUiEvents;
-        _suppressUiEvents = true;
-
-        _presetCombo.BeginUpdate();
-        try
+        using (SuppressUiEvents())
         {
-            _presetCombo.Items.Clear();
-
-            foreach (ToolStripItem oldItem in _trayPresetsMenu.DropDownItems.Cast<ToolStripItem>().ToArray())
+            _presetCombo.BeginUpdate();
+            try
             {
-                oldItem.Dispose();
-            }
-            _trayPresetsMenu.DropDownItems.Clear();
+                _presetCombo.Items.Clear();
 
-            foreach (ColorPreset preset in _builtInPresets)
-            {
-                _presetCombo.Items.Add(new PresetListItem(preset));
-                AddTrayPresetItem(preset);
-            }
+                foreach (ToolStripItem oldItem in _trayPresetsMenu.DropDownItems.Cast<ToolStripItem>().ToArray())
+                {
+                    oldItem.Dispose();
+                }
+                _trayPresetsMenu.DropDownItems.Clear();
 
-            if (_customPresets.Count > 0)
-            {
-                _trayPresetsMenu.DropDownItems.Add(new ToolStripSeparator());
-                foreach (ColorPreset preset in _customPresets)
+                foreach (ColorPreset preset in _builtInPresets)
                 {
                     _presetCombo.Items.Add(new PresetListItem(preset));
                     AddTrayPresetItem(preset);
                 }
-            }
 
-            int selectedIndex = -1;
-            if (!string.IsNullOrWhiteSpace(selectName))
-            {
-                for (int i = 0; i < _presetCombo.Items.Count; i++)
+                if (_customPresets.Count > 0)
                 {
-                    if (_presetCombo.Items[i] is PresetListItem item &&
-                        string.Equals(item.Preset.Name, selectName, StringComparison.OrdinalIgnoreCase))
+                    _trayPresetsMenu.DropDownItems.Add(new ToolStripSeparator());
+                    foreach (ColorPreset preset in _customPresets)
                     {
-                        selectedIndex = i;
-                        break;
+                        _presetCombo.Items.Add(new PresetListItem(preset));
+                        AddTrayPresetItem(preset);
                     }
                 }
+
+                int selectedIndex = -1;
+                if (!string.IsNullOrWhiteSpace(selectName))
+                {
+                    for (int i = 0; i < _presetCombo.Items.Count; i++)
+                    {
+                        if (_presetCombo.Items[i] is PresetListItem item &&
+                            string.Equals(item.Preset.Name, selectName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            selectedIndex = i;
+                            break;
+                        }
+                    }
+                }
+
+                _presetCombo.SelectedIndex = selectedIndex;
+            }
+            finally
+            {
+                _presetCombo.EndUpdate();
             }
 
-            _presetCombo.SelectedIndex = selectedIndex;
+            RefreshSchedulePresetDropdowns();
+            UpdatePresetSelectionMetadata();
+            UpdateTrayPresetCheckmarks();
         }
-        finally
-        {
-            _presetCombo.EndUpdate();
-        }
-
-        RefreshSchedulePresetDropdowns();
-        UpdatePresetSelectionMetadata();
-        UpdateTrayPresetCheckmarks();
-
-        _suppressUiEvents = prevSuppress;
     }
 
     private void AddTrayPresetItem(ColorPreset preset)
     {
-        string label = preset.IsStarred ? $"★ {preset.Name}" : preset.Name;
+        string label = (preset.IsStarred ? $"★ {preset.Name}" : preset.Name).Replace("&", "&&");
         string presetName = preset.Name;
         var item = new ToolStripMenuItem(label)
         {
@@ -1556,53 +1775,56 @@ public sealed partial class MainForm : Form
         }
     }
 
-    private void SelectPresetByName(string presetName, bool saveConfig = true)
+    private bool SelectPresetByName(string presetName, bool saveConfig = true)
     {
         ColorPreset? preset = GetAllPresets()
             .FirstOrDefault(p => string.Equals(p.Name, presetName, StringComparison.OrdinalIgnoreCase));
         if (preset is null)
         {
-            return;
+            return false;
         }
 
-        ColorSettings previous = _config.EffectEnabled ? GetActiveTargetSettings().Clone() : ColorSettings.Neutral();
+        ColorSettings previous = _config.EffectEnabled ? _currentDisplayedSettings.Clone() : ColorSettings.Neutral();
         ColorSettings next = preset.Settings.Clamped();
 
-        _suppressUiEvents = true;
-        _config.ActivePresetName = preset.Name;
-        SetActiveTargetSettings(next);
-        _config.EffectEnabled = true;
-        _editableCustomPresetName = preset.IsBuiltIn ? null : preset.Name;
-
-        for (int i = 0; i < _presetCombo.Items.Count; i++)
+        using (SuppressUiEvents())
         {
-            if (_presetCombo.Items[i] is PresetListItem item &&
-                string.Equals(item.Preset.Name, preset.Name, StringComparison.OrdinalIgnoreCase))
-            {
-                if (_presetCombo.SelectedIndex != i)
-                {
-                    _presetCombo.SelectedIndex = i;
-                }
-                break;
-            }
-        }
+            _config.ActivePresetName = preset.Name;
+            SetActiveTargetSettings(next);
+            _config.EffectEnabled = true;
+            _editableCustomPresetName = preset.IsBuiltIn ? null : preset.Name;
 
-        LoadSettingsIntoSliders(next);
-        UpdatePresetSelectionMetadata();
-        UpdateToggleVisuals();
-        UpdateTrayPresetCheckmarks();
-        _suppressUiEvents = false;
+            for (int i = 0; i < _presetCombo.Items.Count; i++)
+            {
+                if (_presetCombo.Items[i] is PresetListItem item &&
+                    string.Equals(item.Preset.Name, preset.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_presetCombo.SelectedIndex != i)
+                    {
+                        _presetCombo.SelectedIndex = i;
+                    }
+                    break;
+                }
+            }
+
+            LoadSettingsIntoSliders(next);
+            UpdatePresetSelectionMetadata();
+            UpdateToggleVisuals();
+            UpdateTrayPresetCheckmarks();
+        }
 
         StartSmoothTransition(previous, next, targetEnabled: true);
         if (saveConfig)
         {
             FlushPendingConfigSave(forceSave: true);
         }
+
+        return true;
     }
 
     private void OnPresetComboChanged(object? sender, EventArgs e)
     {
-        if (_suppressUiEvents) return;
+        if (IsSuppressingUiEvents) return;
         if (_presetCombo.SelectedItem is PresetListItem selected)
         {
             SelectPresetByName(selected.Preset.Name);
@@ -1612,7 +1834,20 @@ public sealed partial class MainForm : Form
     private void SyncPresetSelectionToCurrentSettings()
     {
         ColorSettings active = GetActiveTargetSettings();
-        ColorPreset? matching = GetAllPresets().FirstOrDefault(p => p.Settings.ValueEquals(active));
+        ColorPreset? matching = null;
+
+        // Preserve current preset selection if its settings still match (avoids jumping to a built-in with identical values)
+        if (!string.IsNullOrWhiteSpace(_config.ActivePresetName))
+        {
+            ColorPreset? current = GetAllPresets().FirstOrDefault(p =>
+                string.Equals(p.Name, _config.ActivePresetName, StringComparison.OrdinalIgnoreCase));
+            if (current is not null && current.Settings.ValueEquals(active))
+            {
+                matching = current;
+            }
+        }
+
+        matching ??= GetAllPresets().FirstOrDefault(p => p.Settings.ValueEquals(active));
         _config.ActivePresetName = matching?.Name;
 
         if (matching is not null)
@@ -1746,12 +1981,12 @@ public sealed partial class MainForm : Form
 
         try
         {
-            _storageService.SaveCustomPresets(_customPresets);
+            List<ColorPreset> saved = _storageService.SaveCustomPresets(_customPresets);
+            ReplaceCustomPresetsList(saved);
         }
         catch (Exception ex)
         {
-            _customPresets.Clear();
-            _customPresets.AddRange(backup);
+            ReplaceCustomPresetsList(backup);
             MessageBox.Show(this, $"Failed to save preset \"{target.Name}\":\n{ex.Message}", "Save Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
@@ -1818,12 +2053,12 @@ public sealed partial class MainForm : Form
 
         try
         {
-            _storageService.SaveCustomPresets(_customPresets);
+            List<ColorPreset> saved = _storageService.SaveCustomPresets(_customPresets);
+            ReplaceCustomPresetsList(saved);
         }
         catch (Exception ex)
         {
-            _customPresets.Clear();
-            _customPresets.AddRange(backup);
+            ReplaceCustomPresetsList(backup);
             MessageBox.Show(this, $"Failed to save custom preset:\n{ex.Message}", "Save Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
@@ -1839,24 +2074,59 @@ public sealed partial class MainForm : Form
     {
         if (_presetCombo.SelectedItem is not PresetListItem selected || selected.Preset.IsBuiltIn) return;
 
-        if (MessageBox.Show(this, $"Delete custom preset \"{selected.Preset.Name}\"?", "Delete Preset", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+        string deletedName = selected.Preset.Name;
+        int affectedRules = _config.AppProfiles.Count(r =>
+            r.Action == AppProfileAction.ApplyPreset &&
+            string.Equals(r.PresetName, deletedName, StringComparison.OrdinalIgnoreCase));
+        bool usedInSchedule = string.Equals(_config.Schedule.DayPresetName, deletedName, StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(_config.Schedule.NightPresetName, deletedName, StringComparison.OrdinalIgnoreCase);
+
+        string extraNote = (affectedRules > 0 || usedInSchedule)
+            ? "\n\nNote: Any Auto-Profile rules or Schedule slots referencing this preset will be updated/disabled."
+            : string.Empty;
+
+        if (MessageBox.Show(this, $"Delete custom preset \"{deletedName}\"?{extraNote}", "Delete Preset", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
         {
             return;
         }
 
         List<ColorPreset> backup = _customPresets.Select(p => p.Clone()).ToList();
-        _customPresets.RemoveAll(p => string.Equals(p.Name, selected.Preset.Name, StringComparison.OrdinalIgnoreCase));
+        _customPresets.RemoveAll(p => string.Equals(p.Name, deletedName, StringComparison.OrdinalIgnoreCase));
 
         try
         {
-            _storageService.SaveCustomPresets(_customPresets);
+            List<ColorPreset> saved = _storageService.SaveCustomPresets(_customPresets);
+            ReplaceCustomPresetsList(saved);
         }
         catch (Exception ex)
         {
-            _customPresets.Clear();
-            _customPresets.AddRange(backup);
+            ReplaceCustomPresetsList(backup);
             MessageBox.Show(this, $"Failed to delete custom preset:\n{ex.Message}", "Delete Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
+        }
+
+        // Clean up dangling references in Auto-Profiles and Schedule
+        if (affectedRules > 0)
+        {
+            foreach (AppProfileRule rule in _config.AppProfiles)
+            {
+                if (rule.Action == AppProfileAction.ApplyPreset &&
+                    string.Equals(rule.PresetName, deletedName, StringComparison.OrdinalIgnoreCase))
+                {
+                    rule.Enabled = false;
+                    rule.PresetName = "Balanced Desktop";
+                }
+            }
+            RefreshAppRulesList();
+        }
+
+        if (string.Equals(_config.Schedule.DayPresetName, deletedName, StringComparison.OrdinalIgnoreCase))
+        {
+            _config.Schedule.DayPresetName = "Balanced Desktop";
+        }
+        if (string.Equals(_config.Schedule.NightPresetName, deletedName, StringComparison.OrdinalIgnoreCase))
+        {
+            _config.Schedule.NightPresetName = "Night Warm";
         }
 
         _config.ActivePresetName = null;
@@ -1864,6 +2134,13 @@ public sealed partial class MainForm : Form
         FlushPendingConfigSave(forceSave: true);
         RefreshPresetLists(null);
         UpdateStatusAndTrayText();
+    }
+
+    private static string BuildBoundedName(string baseName, string suffix)
+    {
+        int maxBase = Math.Max(1, StorageService.MaxPresetNameLength - suffix.Length);
+        string trimmedBase = baseName.Length > maxBase ? baseName[..maxBase].TrimEnd() : baseName;
+        return trimmedBase + suffix;
     }
 
     private void ImportPresets()
@@ -1894,14 +2171,14 @@ public sealed partial class MainForm : Form
                 string targetName = preset.Name;
                 if (_builtInPresets.Any(b => string.Equals(b.Name, targetName, StringComparison.OrdinalIgnoreCase)))
                 {
-                    targetName = $"{targetName} (Imported)";
+                    targetName = BuildBoundedName(targetName, " (Imported)");
                 }
 
                 string uniqueName = targetName;
                 int suffix = 2;
                 while (!batchNames.Add(uniqueName))
                 {
-                    uniqueName = $"{targetName} ({suffix++})";
+                    uniqueName = BuildBoundedName(targetName, $" ({suffix++})");
                 }
 
                 resolved.Add((uniqueName, preset));
@@ -1967,7 +2244,8 @@ public sealed partial class MainForm : Form
                 return;
             }
 
-            _storageService.SaveCustomPresets(_customPresets);
+            List<ColorPreset> saved = _storageService.SaveCustomPresets(_customPresets);
+            ReplaceCustomPresetsList(saved);
             RefreshPresetLists(_config.ActivePresetName);
 
             if (addedOrUpdated == 1 && lastImportedName is not null)
@@ -1987,8 +2265,7 @@ public sealed partial class MainForm : Form
         }
         catch (Exception ex)
         {
-            _customPresets.Clear();
-            _customPresets.AddRange(backup);
+            ReplaceCustomPresetsList(backup);
             RefreshPresetLists(_config.ActivePresetName);
             MessageBox.Show(this, $"Failed to import presets:\n{ex.Message}", "Import Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
@@ -2138,10 +2415,27 @@ public sealed partial class MainForm : Form
         }
     }
 
+    private void CancelAllInlineSliderEdits()
+    {
+        _brightnessRow.CancelInlineEdit();
+        _contrastRow.CancelInlineEdit();
+        _saturationRow.CancelInlineEdit();
+        _hueRow.CancelInlineEdit();
+        _gammaRow.CancelInlineEdit();
+        _tempRow.CancelInlineEdit();
+        _tintRow?.CancelInlineEdit();
+        _blackLevelRow?.CancelInlineEdit();
+        _vibranceRow?.CancelInlineEdit();
+        _redGainRow?.CancelInlineEdit();
+        _greenGainRow?.CancelInlineEdit();
+        _blueGainRow?.CancelInlineEdit();
+        _grayscaleRow?.CancelInlineEdit();
+        _hwBrightnessRow?.CancelInlineEdit();
+    }
+
     private void OnSliderValueChanged(object? sender, EventArgs e)
     {
-        RefreshAllSliderValueLabels();
-        if (_suppressUiEvents)
+        if (IsSuppressingUiEvents)
         {
             return;
         }
@@ -2150,10 +2444,11 @@ public sealed partial class MainForm : Form
         SetActiveTargetSettings(updated);
         _config.EffectEnabled = true;
 
-        _suppressUiEvents = true;
-        SyncPresetSelectionToCurrentSettings();
-        UpdateToggleVisuals();
-        _suppressUiEvents = false;
+        using (SuppressUiEvents())
+        {
+            SyncPresetSelectionToCurrentSettings();
+            UpdateToggleVisuals();
+        }
 
         ScheduleDisplayApply();
         ScheduleConfigSave();
@@ -2177,8 +2472,6 @@ public sealed partial class MainForm : Form
         _blueGainRow.Value = s.BlueGain;
         _grayscaleRow.Value = s.Grayscale;
         SetColorVisionComboValue(s.ColorVisionMode);
-
-        RefreshAllSliderValueLabels();
     }
 
     private ColorSettings ReadSettingsFromSliders() => new()
@@ -2199,24 +2492,6 @@ public sealed partial class MainForm : Form
         ColorVisionMode = GetColorVisionComboValue()
     };
 
-    private void RefreshAllSliderValueLabels()
-    {
-        _brightnessRow.RefreshValueText();
-        _contrastRow.RefreshValueText();
-        _saturationRow.RefreshValueText();
-        _hueRow.RefreshValueText();
-        _gammaRow.RefreshValueText();
-        _tempRow.RefreshValueText();
-
-        _tintRow.RefreshValueText();
-        _blackLevelRow.RefreshValueText();
-        _vibranceRow.RefreshValueText();
-        _redGainRow.RefreshValueText();
-        _greenGainRow.RefreshValueText();
-        _blueGainRow.RefreshValueText();
-        _grayscaleRow.RefreshValueText();
-    }
-
     private void ApplyCurrentSettings(bool forceReapply = false)
     {
         if (_isComparingRaw) return;
@@ -2226,17 +2501,17 @@ public sealed partial class MainForm : Form
 
     private void ApplySettingsToDisplayService(ColorSettings settings, bool enabled, bool forceReapply)
     {
+        ColorSettings clamped = settings.Clamped();
+        _currentDisplayedSettings = enabled ? clamped : ColorSettings.Neutral();
+
         if (!IsPerDisplayMode)
         {
-            _displayService.Apply(settings, enabled, forceReapply);
+            _displayService.Apply(clamped, enabled, forceReapply);
         }
         else
         {
-            var map = new Dictionary<string, ColorSettings>(_config.PerDisplaySettings, StringComparer.OrdinalIgnoreCase)
-            {
-                [_config.SelectedDisplayId] = settings.Clamped()
-            };
-            _displayService.ApplyPerDisplay(map, enabled, forceReapply);
+            _config.PerDisplaySettings[_config.SelectedDisplayId] = clamped;
+            _displayService.ApplyPerDisplay(_config.PerDisplaySettings, enabled, forceReapply);
         }
     }
 
@@ -2269,27 +2544,36 @@ public sealed partial class MainForm : Form
 
     private void SyncTrayWheelState()
     {
+        bool ok = _trayWheelHook.SetEnabled(_config.TrayWheelBrightnessEnabled);
+        if (_config.TrayWheelBrightnessEnabled && !ok)
+        {
+            _config.TrayWheelBrightnessEnabled = false;
+        }
+
         _trayWheelItem.Checked = _config.TrayWheelBrightnessEnabled;
         if (_trayWheelCheck is not null && _trayWheelCheck.Checked != _config.TrayWheelBrightnessEnabled)
         {
-            _trayWheelCheck.Checked = _config.TrayWheelBrightnessEnabled;
+            using (SuppressUiEvents())
+            {
+                _trayWheelCheck.Checked = _config.TrayWheelBrightnessEnabled;
+            }
         }
-        _trayWheelHook.SetEnabled(_config.TrayWheelBrightnessEnabled);
     }
 
     private void OnStartWithWindowsChanged(object? sender, EventArgs e)
     {
         _trayStartWindowsItem.Checked = _startWithWindowsCheck.Checked;
-        if (_suppressUiEvents) return;
+        if (IsSuppressingUiEvents) return;
 
         bool desired = _startWithWindowsCheck.Checked;
         bool ok = StartupService.SetStartWithWindows(desired, _startMinimizedCheck.Checked);
         if (!ok)
         {
-            _suppressUiEvents = true;
-            _startWithWindowsCheck.Checked = !desired;
-            _trayStartWindowsItem.Checked = !desired;
-            _suppressUiEvents = false;
+            using (SuppressUiEvents())
+            {
+                _startWithWindowsCheck.Checked = !desired;
+                _trayStartWindowsItem.Checked = !desired;
+            }
             MessageBox.Show(this, "Could not update the Windows startup registry entry.", "LumaTray", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
@@ -2297,7 +2581,7 @@ public sealed partial class MainForm : Form
     private void OnStartMinimizedChanged(object? sender, EventArgs e)
     {
         _trayStartMinimizedItem.Checked = _startMinimizedCheck.Checked;
-        if (_suppressUiEvents) return;
+        if (IsSuppressingUiEvents) return;
 
         _config.StartMinimized = _startMinimizedCheck.Checked;
         FlushPendingConfigSave(forceSave: true);
@@ -2380,6 +2664,14 @@ public sealed partial class MainForm : Form
 
     private sealed class DarkMenuRenderer : ToolStripProfessionalRenderer
     {
+        private static readonly SolidBrush CheckBgBrush = new(ThemeColors.AccentBlue);
+        private static readonly Pen CheckMarkPen = new(Color.White, 1.8f)
+        {
+            StartCap = LineCap.Round,
+            EndCap = LineCap.Round,
+            LineJoin = LineJoin.Round
+        };
+
         public DarkMenuRenderer() : base(new DarkMenuColorTable())
         {
         }
@@ -2387,21 +2679,13 @@ public sealed partial class MainForm : Form
         protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
         {
             Rectangle rect = e.ImageRectangle;
-            using var bgBrush = new SolidBrush(ThemeColors.AccentBlue);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            e.Graphics.FillRectangle(bgBrush, rect);
-
-            using var pen = new Pen(Color.White, 1.8f)
-            {
-                StartCap = LineCap.Round,
-                EndCap = LineCap.Round,
-                LineJoin = LineJoin.Round
-            };
+            e.Graphics.FillRectangle(CheckBgBrush, rect);
 
             PointF p1 = new(rect.Left + rect.Width * 0.24f, rect.Top + rect.Height * 0.52f);
             PointF p2 = new(rect.Left + rect.Width * 0.44f, rect.Top + rect.Height * 0.72f);
             PointF p3 = new(rect.Left + rect.Width * 0.78f, rect.Top + rect.Height * 0.30f);
-            e.Graphics.DrawLines(pen, [p1, p2, p3]);
+            e.Graphics.DrawLines(CheckMarkPen, [p1, p2, p3]);
         }
     }
 

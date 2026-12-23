@@ -1,10 +1,10 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using LumaTray.Models;
 using LumaTray.Services;
@@ -28,6 +28,7 @@ public sealed class AppRuleDialog : Form
 
     public AppRuleDialog(IEnumerable<string> presetNames)
     {
+        AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = "Add Per-App Auto-Profile Rule";
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -58,11 +59,6 @@ public sealed class AppRuleDialog : Form
             ForeColor = ThemeColors.TextPrimary,
             FlatStyle = FlatStyle.Flat
         };
-
-        foreach (string exe in GetRunningWindowedExecutables())
-        {
-            _processCombo.Items.Add(exe);
-        }
 
         var browseBtn = new Button
         {
@@ -187,29 +183,68 @@ public sealed class AppRuleDialog : Form
         Controls.AddRange([procLabel, _processCombo, browseBtn, actionLabel, _actionCombo, presetLabel, _presetCombo, addBtn, cancelBtn]);
     }
 
-    private static List<string> GetRunningWindowedExecutables()
+    protected override void OnShown(EventArgs e)
     {
-        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        try
-        {
-            foreach (Process p in Process.GetProcesses())
+        base.OnShown(e);
+        Task.Run(GetRunningWindowedExecutables)
+            .ContinueWith(t =>
             {
+                if (t.IsFaulted || IsDisposed || Disposing || !IsHandleCreated) return;
+                List<string> exes = t.Result;
                 try
                 {
-                    if (p.MainWindowHandle != IntPtr.Zero && !string.IsNullOrWhiteSpace(p.ProcessName))
+                    BeginInvoke(() =>
                     {
-                        names.Add(p.ProcessName + ".exe");
-                    }
+                        if (IsDisposed || Disposing) return;
+                        _processCombo.BeginUpdate();
+                        try
+                        {
+                            _processCombo.Items.Clear();
+                            foreach (string exe in exes)
+                            {
+                                _processCombo.Items.Add(exe);
+                            }
+                        }
+                        finally
+                        {
+                            _processCombo.EndUpdate();
+                        }
+                    });
                 }
                 catch
                 {
-                    // Skip inaccessible processes
+                    // Ignore if dialog closed before completion
                 }
-                finally
+            });
+    }
+
+    private static List<string> GetRunningWindowedExecutables()
+    {
+        var seenPids = new HashSet<uint>();
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        uint currentPid = (uint)Environment.ProcessId;
+
+        try
+        {
+            NativeMethods.EnumWindowsProc callback = (IntPtr hwnd, IntPtr _) =>
+            {
+                if (NativeMethods.IsWindowVisible(hwnd))
                 {
-                    p.Dispose();
+                    _ = NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+                    if (pid != 0 && pid != currentPid && seenPids.Add(pid))
+                    {
+                        string? exe = ForegroundAppService.GetProcessExeNameByPid(pid);
+                        if (!string.IsNullOrWhiteSpace(exe))
+                        {
+                            names.Add(exe);
+                        }
+                    }
                 }
-            }
+                return true;
+            };
+
+            NativeMethods.EnumWindows(callback, IntPtr.Zero);
+            GC.KeepAlive(callback);
         }
         catch
         {

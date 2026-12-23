@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text.Json.Serialization;
 using System.Windows.Forms;
 
@@ -51,6 +52,8 @@ public sealed class AppProfileRule
 
 public sealed class ScheduleConfig
 {
+    private static readonly string[] TimeFormats = ["h\\:mm", "hh\\:mm"];
+
     public bool Enabled { get; set; } = false;
     public bool UseSunriseSunset { get; set; } = false;
     public string DayPresetName { get; set; } = "Balanced Desktop";
@@ -74,9 +77,28 @@ public sealed class ScheduleConfig
         FadeDurationMinutes = Math.Clamp(FadeDurationMinutes, 1, 60)
     };
 
+    public static bool TryParseTimeString(string? input, out TimeSpan result)
+    {
+        result = TimeSpan.Zero;
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return false;
+        }
+
+        string trimmed = input.Trim();
+        if (TimeSpan.TryParseExact(trimmed, TimeFormats, CultureInfo.InvariantCulture, out TimeSpan ts) &&
+            ts >= TimeSpan.Zero && ts < TimeSpan.FromDays(1))
+        {
+            result = ts;
+            return true;
+        }
+
+        return false;
+    }
+
     public static string NormalizeTimeString(string? input, string fallback)
     {
-        if (TimeSpan.TryParse(input, out TimeSpan ts) && ts >= TimeSpan.Zero && ts < TimeSpan.FromDays(1))
+        if (TryParseTimeString(input, out TimeSpan ts))
         {
             return $"{ts.Hours:00}:{ts.Minutes:00}";
         }
@@ -99,7 +121,7 @@ public sealed class HotkeyBinding
         Control = ctrl;
         Alt = alt;
         Shift = shift;
-        Key = key;
+        Key = key & Keys.KeyCode;
     }
 
     public uint ToWin32Modifiers()
@@ -112,7 +134,23 @@ public sealed class HotkeyBinding
         return mods;
     }
 
-    public bool IsValid => Key != Keys.None && (Control || Alt || Shift || Win);
+    public uint ToWin32VirtualKey() => (uint)(Key & Keys.KeyCode);
+
+    public bool IsValid => (Key & Keys.KeyCode) != Keys.None && (Control || Alt || Shift || Win);
+
+    public bool SameShortcutAs(HotkeyBinding? other)
+    {
+        if (other is null || !IsValid || !other.IsValid)
+        {
+            return false;
+        }
+
+        return Control == other.Control &&
+               Alt == other.Alt &&
+               Shift == other.Shift &&
+               Win == other.Win &&
+               (Key & Keys.KeyCode) == (other.Key & Keys.KeyCode);
+    }
 
     public HotkeyBinding Clone() => new()
     {
@@ -120,22 +158,23 @@ public sealed class HotkeyBinding
         Alt = Alt,
         Shift = Shift,
         Win = Win,
-        Key = Key
+        Key = Key & Keys.KeyCode
     };
 
     public override string ToString()
     {
-        if (Key == Keys.None)
+        Keys keyCode = Key & Keys.KeyCode;
+        if (keyCode == Keys.None)
         {
             return "(Disabled)";
         }
 
-        var parts = new List<string>(4);
+        var parts = new List<string>(5);
         if (Control) parts.Add("Ctrl");
         if (Alt) parts.Add("Alt");
         if (Shift) parts.Add("Shift");
         if (Win) parts.Add("Win");
-        parts.Add(Key.ToString());
+        parts.Add(keyCode.ToString());
         return string.Join("+", parts);
     }
 }
@@ -167,6 +206,7 @@ public sealed class DisplayInfo
     public string DeviceName { get; init; } = string.Empty;
     public string FriendlyName { get; init; } = string.Empty;
     public bool IsPrimary { get; init; }
+    public bool IsInternal { get; init; }
     public IntPtr HMonitor { get; init; }
 
     public override string ToString() => FriendlyName;

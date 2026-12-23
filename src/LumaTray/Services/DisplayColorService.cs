@@ -10,6 +10,10 @@ public sealed class DisplayColorService : IDisposable
     private readonly object _syncLock = new();
     private readonly Dictionary<string, NativeMethods.GammaRamp> _originalGammaRamps = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _modifiedGammaDevices = new(StringComparer.OrdinalIgnoreCase);
+    private readonly float[] _scratchMatrix = new float[25];
+    private readonly float[] _scratchIdentity = ColorMatrixMath.BuildIdentityMatrix();
+    private NativeMethods.GammaRamp _scratchRamp = CreateEmptyRamp();
+
     private List<string> _cachedDisplayDevices = [];
     private List<DisplayInfo> _cachedDisplays = [];
     private NativeMethods.GammaRamp? _fallbackPrimaryRamp;
@@ -116,8 +120,8 @@ public sealed class DisplayColorService : IDisposable
             bool matrixNeutral = clamped.IsMatrixNeutral();
             bool gammaNeutral = IsGammaNeutral(clamped.Gamma);
 
-            bool needMatrixUpdate = forceReapply || switchedMode || !_hasApplied || !_lastAppliedEnabled || !_lastAppliedSettings.MatrixEquals(clamped);
-            bool needGammaUpdate = forceReapply || switchedMode || !_hasApplied || !_lastAppliedEnabled || !_lastAppliedSettings.GammaEquals(clamped);
+            bool needMatrixUpdate = forceReapply || switchedMode || !_hasApplied || !_lastAppliedEnabled || !_lastMatrixOk || !_lastAppliedSettings.MatrixEquals(clamped);
+            bool needGammaUpdate = forceReapply || switchedMode || !_hasApplied || !_lastAppliedEnabled || !_lastGammaOk || !_lastAppliedSettings.GammaEquals(clamped);
 
             bool matrixOk = _lastMatrixOk;
             if (_magnificationInitialized)
@@ -126,8 +130,7 @@ public sealed class DisplayColorService : IDisposable
                 {
                     if (_hasActiveMatrixEffect)
                     {
-                        float[] identity = ColorMatrixMath.BuildIdentityMatrix();
-                        var effect = new NativeMethods.MagColorEffect { Transform = identity };
+                        var effect = new NativeMethods.MagColorEffect { Transform = _scratchIdentity };
                         matrixOk = NativeMethods.MagSetFullscreenColorEffect(ref effect);
                         if (matrixOk)
                         {
@@ -142,20 +145,20 @@ public sealed class DisplayColorService : IDisposable
                 }
                 else if (needMatrixUpdate)
                 {
-                    float[] matrix = ColorMatrixMath.BuildColorEffectMatrix(clamped);
-                    if (forceReapply && _hasActiveMatrixEffect && IsCurrentDwmMatrixEqualLocked(matrix))
+                    ColorMatrixMath.BuildColorEffectMatrix(clamped, _scratchMatrix);
+                    if (forceReapply && _hasActiveMatrixEffect && IsCurrentDwmMatrixEqualLocked(_scratchMatrix))
                     {
                         matrixOk = true;
-                        _lastAppliedMatrix = matrix;
+                        SaveLastAppliedMatrixLocked(_scratchMatrix);
                     }
                     else
                     {
-                        var effect = new NativeMethods.MagColorEffect { Transform = matrix };
+                        var effect = new NativeMethods.MagColorEffect { Transform = _scratchMatrix };
                         matrixOk = NativeMethods.MagSetFullscreenColorEffect(ref effect);
                         if (matrixOk)
                         {
                             _hasActiveMatrixEffect = true;
-                            _lastAppliedMatrix = matrix;
+                            SaveLastAppliedMatrixLocked(_scratchMatrix);
                         }
                     }
                 }
@@ -193,6 +196,7 @@ public sealed class DisplayColorService : IDisposable
     /// Applies independent per-monitor settings via each monitor's dedicated 256-entry hardware LUT
     /// (Gamma, Color Temp, Tint, RGB Gain, Contrast, Black Level, Brightness), clearing any desktop-wide
     /// fullscreen Magnification matrix so monitors do not interfere with each other.
+    /// Uses per-monitor dirty tracking to avoid redundant GDI calls on unchanged displays.
     /// </summary>
     public void ApplyPerDisplay(IReadOnlyDictionary<string, ColorSettings> perDisplaySettings, bool enabled, bool forceReapply = false)
     {
@@ -203,20 +207,25 @@ public sealed class DisplayColorService : IDisposable
                 return;
             }
 
+            bool switchedMode = !_lastAppliedPerDisplayMode;
+            bool wasEnabled = _lastAppliedEnabled;
+            Dictionary<string, ColorSettings> previousPerDisplay = _lastAppliedPerDisplay;
+
             _lastAppliedPerDisplayMode = true;
-            _lastAppliedPerDisplay = new Dictionary<string, ColorSettings>(StringComparer.OrdinalIgnoreCase);
+            var nextPerDisplay = new Dictionary<string, ColorSettings>(perDisplaySettings.Count, StringComparer.OrdinalIgnoreCase);
             foreach (KeyValuePair<string, ColorSettings> kvp in perDisplaySettings)
             {
-                _lastAppliedPerDisplay[kvp.Key] = kvp.Value.Clamped();
+                nextPerDisplay[kvp.Key] = kvp.Value.Clamped();
             }
 
             if (!enabled)
             {
-                if (_hasActiveMatrixEffect || _hasModifiedGamma || (forceReapply && _lastAppliedEnabled))
+                if (_hasActiveMatrixEffect || _hasModifiedGamma || (forceReapply && wasEnabled))
                 {
                     ResetToSystemDefaultsLocked();
                 }
 
+                _lastAppliedPerDisplay = nextPerDisplay;
                 _hasApplied = true;
                 _lastAppliedEnabled = false;
                 _lastMatrixOk = _magnificationInitialized;
@@ -228,7 +237,7 @@ public sealed class DisplayColorService : IDisposable
             // Clear desktop-wide Magnification matrix so each display can be tuned independently
             if (_magnificationInitialized && _hasActiveMatrixEffect)
             {
-                var identity = new NativeMethods.MagColorEffect { Transform = ColorMatrixMath.BuildIdentityMatrix() };
+                var identity = new NativeMethods.MagColorEffect { Transform = _scratchIdentity };
                 if (NativeMethods.MagSetFullscreenColorEffect(ref identity))
                 {
                     _hasActiveMatrixEffect = false;
@@ -249,7 +258,7 @@ public sealed class DisplayColorService : IDisposable
             bool anyNonNeutral = false;
             foreach (string deviceName in _cachedDisplayDevices)
             {
-                if (_lastAppliedPerDisplay.TryGetValue(deviceName, out ColorSettings? s) && !s.IsLutNeutral())
+                if (nextPerDisplay.TryGetValue(deviceName, out ColorSettings? s) && !s.IsLutNeutral())
                 {
                     anyNonNeutral = true;
                     break;
@@ -263,6 +272,7 @@ public sealed class DisplayColorService : IDisposable
                     RestoreOriginalGammaRampsLocked();
                 }
 
+                _lastAppliedPerDisplay = nextPerDisplay;
                 _hasApplied = true;
                 _lastAppliedEnabled = true;
                 _lastMatrixOk = true;
@@ -280,16 +290,28 @@ public sealed class DisplayColorService : IDisposable
                 CaptureOriginalGammaRampsLocked(_cachedDisplayDevices, clearExisting: false);
             }
 
-            bool anyApplied = false;
+            bool anyUpdated = false;
+            bool allAttemptedSucceeded = true;
+
             foreach (string deviceName in _cachedDisplayDevices)
             {
-                ColorSettings devSettings = _lastAppliedPerDisplay.TryGetValue(deviceName, out ColorSettings? found)
+                ColorSettings devSettings = nextPerDisplay.TryGetValue(deviceName, out ColorSettings? found)
                     ? found
                     : ColorSettings.Neutral();
+
+                bool hadPrev = previousPerDisplay.TryGetValue(deviceName, out ColorSettings? prevSettings);
+                bool needUpdate = forceReapply || switchedMode || !_hasApplied || !wasEnabled || !_lastGammaOk ||
+                                  !hadPrev || !devSettings.LutEquals(prevSettings);
+
+                if (!needUpdate)
+                {
+                    continue;
+                }
 
                 IntPtr hdc = NativeMethods.CreateDC("DISPLAY", deviceName, null, IntPtr.Zero);
                 if (hdc == IntPtr.Zero)
                 {
+                    allAttemptedSucceeded = false;
                     continue;
                 }
 
@@ -299,17 +321,30 @@ public sealed class DisplayColorService : IDisposable
                         ? saved
                         : null;
 
-                    NativeMethods.GammaRamp ramp = devSettings.IsLutNeutral() && baseline.HasValue
-                        ? baseline.Value.Clone()
-                        : ColorMatrixMath.BuildPerMonitorLutRamp(devSettings, baseline);
-
-                    if (NativeMethods.SetDeviceGammaRamp(hdc, ref ramp))
+                    if (devSettings.IsLutNeutral() && baseline.HasValue)
                     {
-                        anyApplied = true;
-                        if (!devSettings.IsLutNeutral())
+                        CopyRamp(baseline.Value, ref _scratchRamp);
+                    }
+                    else
+                    {
+                        ColorMatrixMath.BuildPerMonitorLutRamp(devSettings, baseline, ref _scratchRamp);
+                    }
+
+                    if (NativeMethods.SetDeviceGammaRamp(hdc, ref _scratchRamp))
+                    {
+                        anyUpdated = true;
+                        if (devSettings.IsLutNeutral())
+                        {
+                            _modifiedGammaDevices.Remove(deviceName);
+                        }
+                        else
                         {
                             _modifiedGammaDevices.Add(deviceName);
                         }
+                    }
+                    else
+                    {
+                        allAttemptedSucceeded = false;
                     }
                 }
                 finally
@@ -318,16 +353,18 @@ public sealed class DisplayColorService : IDisposable
                 }
             }
 
-            if (anyApplied)
+            if (_modifiedGammaDevices.Count > 0)
             {
                 _hasModifiedGamma = true;
             }
 
+            bool gammaOk = anyUpdated || (allAttemptedSucceeded && _modifiedGammaDevices.Count > 0);
+            _lastAppliedPerDisplay = nextPerDisplay;
             _hasApplied = true;
             _lastAppliedEnabled = true;
             _lastMatrixOk = true;
-            _lastGammaOk = anyApplied;
-            _lastStatusNote = anyApplied
+            _lastGammaOk = gammaOk;
+            _lastStatusNote = gammaOk
                 ? "Per-display hardware LUT active"
                 : "Per-display LUT blocked by display driver/HDR";
         }
@@ -428,6 +465,12 @@ public sealed class DisplayColorService : IDisposable
         }
     }
 
+    private void SaveLastAppliedMatrixLocked(float[] source)
+    {
+        _lastAppliedMatrix ??= new float[25];
+        Array.Copy(source, _lastAppliedMatrix, 25);
+    }
+
     private void VerifyAndRestoreMatrixIfLostLocked()
     {
         if (!_magnificationInitialized || !_hasActiveMatrixEffect || _lastAppliedMatrix is null)
@@ -465,10 +508,7 @@ public sealed class DisplayColorService : IDisposable
     {
         if (_magnificationInitialized && _hasActiveMatrixEffect)
         {
-            var identity = new NativeMethods.MagColorEffect
-            {
-                Transform = ColorMatrixMath.BuildIdentityMatrix()
-            };
+            var identity = new NativeMethods.MagColorEffect { Transform = _scratchIdentity };
             if (NativeMethods.MagSetFullscreenColorEffect(ref identity))
             {
                 _hasActiveMatrixEffect = false;
@@ -612,8 +652,8 @@ public sealed class DisplayColorService : IDisposable
                     ? saved
                     : null;
 
-                var ramp = ColorMatrixMath.BuildGammaRamp(gamma, baseline);
-                if (NativeMethods.SetDeviceGammaRamp(hdc, ref ramp))
+                ColorMatrixMath.BuildGammaRamp(gamma, baseline, ref _scratchRamp);
+                if (NativeMethods.SetDeviceGammaRamp(hdc, ref _scratchRamp))
                 {
                     anyApplied = true;
                     _modifiedGammaDevices.Add(deviceName);
@@ -632,8 +672,8 @@ public sealed class DisplayColorService : IDisposable
             {
                 try
                 {
-                    var ramp = ColorMatrixMath.BuildGammaRamp(gamma, _fallbackPrimaryRamp);
-                    anyApplied = NativeMethods.SetDeviceGammaRamp(hdc, ref ramp);
+                    ColorMatrixMath.BuildGammaRamp(gamma, _fallbackPrimaryRamp, ref _scratchRamp);
+                    anyApplied = NativeMethods.SetDeviceGammaRamp(hdc, ref _scratchRamp);
                     if (anyApplied)
                     {
                         _fallbackGammaApplied = true;
@@ -672,11 +712,16 @@ public sealed class DisplayColorService : IDisposable
 
             try
             {
-                NativeMethods.GammaRamp ramp = _originalGammaRamps.TryGetValue(deviceName, out var saved)
-                    ? saved.Clone()
-                    : ColorMatrixMath.BuildGammaRamp(ColorSettings.DefaultGamma, null);
+                if (_originalGammaRamps.TryGetValue(deviceName, out var saved))
+                {
+                    CopyRamp(saved, ref _scratchRamp);
+                }
+                else
+                {
+                    ColorMatrixMath.BuildGammaRamp(ColorSettings.DefaultGamma, null, ref _scratchRamp);
+                }
 
-                if (NativeMethods.SetDeviceGammaRamp(hdc, ref ramp))
+                if (NativeMethods.SetDeviceGammaRamp(hdc, ref _scratchRamp))
                 {
                     anyRestored = true;
                 }
@@ -694,10 +739,15 @@ public sealed class DisplayColorService : IDisposable
             {
                 try
                 {
-                    NativeMethods.GammaRamp ramp = _fallbackPrimaryRamp.HasValue
-                        ? _fallbackPrimaryRamp.Value.Clone()
-                        : ColorMatrixMath.BuildGammaRamp(ColorSettings.DefaultGamma, null);
-                    NativeMethods.SetDeviceGammaRamp(hdc, ref ramp);
+                    if (_fallbackPrimaryRamp.HasValue)
+                    {
+                        CopyRamp(_fallbackPrimaryRamp.Value, ref _scratchRamp);
+                    }
+                    else
+                    {
+                        ColorMatrixMath.BuildGammaRamp(ColorSettings.DefaultGamma, null, ref _scratchRamp);
+                    }
+                    NativeMethods.SetDeviceGammaRamp(hdc, ref _scratchRamp);
                 }
                 finally
                 {
@@ -758,6 +808,7 @@ public sealed class DisplayColorService : IDisposable
 
     private static List<DisplayInfo> EnumerateDisplayInfos()
     {
+        HashSet<string> internalDevices = QueryInternalPanelDeviceNames();
         var result = new List<DisplayInfo>();
         int monitorNumber = 1;
 
@@ -771,6 +822,7 @@ public sealed class DisplayColorService : IDisposable
             if (NativeMethods.GetMonitorInfo(hMonitor, ref info) && !string.IsNullOrWhiteSpace(info.szDevice))
             {
                 bool isPrimary = (info.dwFlags & NativeMethods.MONITORINFOF_PRIMARY) != 0;
+                bool isInternal = internalDevices.Contains(info.szDevice);
                 string monitorName = ResolveMonitorFriendlyString(info.szDevice);
                 string primaryTag = isPrimary ? " [Primary]" : string.Empty;
                 string label = string.IsNullOrWhiteSpace(monitorName)
@@ -782,6 +834,7 @@ public sealed class DisplayColorService : IDisposable
                     DeviceName = info.szDevice,
                     FriendlyName = label,
                     IsPrimary = isPrimary,
+                    IsInternal = isInternal,
                     HMonitor = hMonitor
                 });
                 monitorNumber++;
@@ -820,6 +873,7 @@ public sealed class DisplayColorService : IDisposable
                         DeviceName = device.DeviceName,
                         FriendlyName = $"Monitor {monitorNumber}{primaryTag}",
                         IsPrimary = isPrimary,
+                        IsInternal = internalDevices.Contains(device.DeviceName),
                         HMonitor = IntPtr.Zero
                     });
                     monitorNumber++;
@@ -830,6 +884,70 @@ public sealed class DisplayColorService : IDisposable
         }
 
         return result;
+    }
+
+    private static HashSet<string> QueryInternalPanelDeviceNames()
+    {
+        var internalSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (NativeMethods.GetDisplayConfigBufferSizes(
+                    NativeMethods.QDC_ONLY_ACTIVE_PATHS,
+                    out uint pathCount,
+                    out uint modeCount) != 0 || pathCount == 0)
+            {
+                return internalSet;
+            }
+
+            var paths = new NativeMethods.DisplayConfigPathInfo[pathCount];
+            var modes = new NativeMethods.DisplayConfigModeInfo[modeCount];
+            if (NativeMethods.QueryDisplayConfig(
+                    NativeMethods.QDC_ONLY_ACTIVE_PATHS,
+                    ref pathCount,
+                    paths,
+                    ref modeCount,
+                    modes,
+                    IntPtr.Zero) != 0)
+            {
+                return internalSet;
+            }
+
+            for (int i = 0; i < pathCount; i++)
+            {
+                uint tech = paths[i].TargetInfo.OutputTechnology;
+                bool isInternal = tech == NativeMethods.DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL ||
+                                  tech == NativeMethods.DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED ||
+                                  tech == NativeMethods.DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED ||
+                                  tech == NativeMethods.DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS;
+                if (!isInternal)
+                {
+                    continue;
+                }
+
+                var sourceName = new NativeMethods.DisplayConfigSourceDeviceName
+                {
+                    Header = new NativeMethods.DisplayConfigDeviceInfoHeader
+                    {
+                        Type = NativeMethods.DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                        Size = (uint)Marshal.SizeOf<NativeMethods.DisplayConfigSourceDeviceName>(),
+                        AdapterId = paths[i].SourceInfo.AdapterId,
+                        Id = paths[i].SourceInfo.Id
+                    }
+                };
+
+                if (NativeMethods.DisplayConfigGetDeviceInfo(ref sourceName) == 0 &&
+                    !string.IsNullOrWhiteSpace(sourceName.ViewGdiDeviceName))
+                {
+                    internalSet.Add(sourceName.ViewGdiDeviceName);
+                }
+            }
+        }
+        catch
+        {
+            // Fall back safely if QueryDisplayConfig is unavailable
+        }
+
+        return internalSet;
     }
 
     private static string ResolveMonitorFriendlyString(string deviceName)
@@ -858,6 +976,13 @@ public sealed class DisplayColorService : IDisposable
         Green = new ushort[256],
         Blue = new ushort[256]
     };
+
+    private static void CopyRamp(NativeMethods.GammaRamp source, ref NativeMethods.GammaRamp destination)
+    {
+        Array.Copy(source.Red, destination.Red, 256);
+        Array.Copy(source.Green, destination.Green, 256);
+        Array.Copy(source.Blue, destination.Blue, 256);
+    }
 
     public void Dispose()
     {

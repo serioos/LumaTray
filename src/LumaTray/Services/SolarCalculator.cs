@@ -22,10 +22,13 @@ public static class SolarCalculator
     {
         double lat = Math.Clamp(latitude, -89.0, 89.0);
         double lon = Math.Clamp(longitude, -180.0, 180.0);
-        double tzOffsetHours = TimeZoneInfo.Local.GetUtcOffset(localDate).TotalHours;
 
-        int dayOfYear = localDate.DayOfYear;
-        double gamma = 2.0 * Math.PI / 365.0 * (dayOfYear - 1);
+        // Evaluate timezone offset and fractional year at local solar noon to avoid DST midnight errors
+        DateTime localNoon = localDate.Date.AddHours(12);
+        double tzOffsetHours = TimeZoneInfo.Local.GetUtcOffset(localNoon).TotalHours;
+
+        double daysInYear = DateTime.IsLeapYear(localDate.Year) ? 366.0 : 365.0;
+        double gamma = 2.0 * Math.PI / daysInYear * (localDate.DayOfYear - 1 + 0.5);
 
         double eqTime = 229.18 * (
             0.000075
@@ -59,13 +62,12 @@ public static class SolarCalculator
         }
 
         double haDeg = Math.Acos(cosHa) * 180.0 / Math.PI;
-        double sunriseMinutes = 720.0 - 4.0 * (lon + haDeg) - eqTime + (tzOffsetHours * 60.0);
-        double sunsetMinutes = 720.0 - 4.0 * (lon - haDeg) - eqTime + (tzOffsetHours * 60.0);
+        double sunriseMinutes = WrapMinutes(720.0 - 4.0 * (lon + haDeg) - eqTime + (tzOffsetHours * 60.0));
+        double sunsetMinutes = WrapMinutes(720.0 - 4.0 * (lon - haDeg) - eqTime + (tzOffsetHours * 60.0));
 
-        sunriseMinutes = Math.Clamp(sunriseMinutes, 0.0, 1439.0);
-        sunsetMinutes = Math.Clamp(sunsetMinutes, 0.0, 1439.0);
-
-        return (TimeSpan.FromMinutes(Math.Round(sunriseMinutes)), TimeSpan.FromMinutes(Math.Round(sunsetMinutes)));
+        return (
+            TimeSpan.FromMinutes(Math.Round(sunriseMinutes) % 1440.0),
+            TimeSpan.FromMinutes(Math.Round(sunsetMinutes) % 1440.0));
     }
 
     public static ScheduleEvaluation Evaluate(ScheduleConfig config, DateTime localNow)
@@ -80,8 +82,8 @@ public static class SolarCalculator
         }
         else
         {
-            dayStart = TimeSpan.TryParse(safe.DayStartTime, out TimeSpan d) ? d : TimeSpan.FromHours(7);
-            nightStart = TimeSpan.TryParse(safe.NightStartTime, out TimeSpan n) ? n : TimeSpan.FromHours(20);
+            dayStart = ScheduleConfig.TryParseTimeString(safe.DayStartTime, out TimeSpan d) ? d : TimeSpan.FromHours(7);
+            nightStart = ScheduleConfig.TryParseTimeString(safe.NightStartTime, out TimeSpan n) ? n : TimeSpan.FromHours(20);
         }
 
         double nowMin = localNow.TimeOfDay.TotalMinutes;
@@ -89,57 +91,50 @@ public static class SolarCalculator
         double nightMin = nightStart.TotalMinutes;
         double fadeMin = safe.FadeDurationMinutes;
 
-        // Normalize so dayMin < nightMin if standard schedule; handle inverted schedules gracefully
         double nightWeight;
         bool inTransition = false;
 
-        if (dayMin < nightMin)
+        if (Math.Abs(dayMin - nightMin) < 0.001)
         {
-            if (nowMin >= dayMin && nowMin < dayMin + fadeMin)
-            {
-                // Fading from Night (1.0) -> Day (0.0)
-                double p = (nowMin - dayMin) / fadeMin;
-                nightWeight = 1.0 - SmoothStep(p);
-                inTransition = true;
-            }
-            else if (nowMin >= dayMin + fadeMin && nowMin < nightMin)
-            {
-                nightWeight = 0.0;
-            }
-            else if (nowMin >= nightMin && nowMin < nightMin + fadeMin)
-            {
-                // Fading from Day (0.0) -> Night (1.0)
-                double p = (nowMin - nightMin) / fadeMin;
-                nightWeight = SmoothStep(p);
-                inTransition = true;
-            }
-            else
-            {
-                nightWeight = 1.0;
-            }
+            // Identical start times: default to steady Day preset without abrupt snapping
+            nightWeight = 0.0;
         }
         else
         {
-            // Inverted schedule (e.g., Night starts at 02:00, Day starts at 10:00)
-            if (nowMin >= nightMin && nowMin < nightMin + fadeMin)
+            // Circular 24-hour distances handle both standard and inverted schedules plus cross-midnight fades seamlessly
+            double sinceDay = WrapMinutes(nowMin - dayMin);
+            double sinceNight = WrapMinutes(nowMin - nightMin);
+            double dayDuration = WrapMinutes(nightMin - dayMin);
+            double nightDuration = WrapMinutes(dayMin - nightMin);
+
+            double effectiveDayFade = Math.Min(fadeMin, dayDuration);
+            double effectiveNightFade = Math.Min(fadeMin, nightDuration);
+
+            if (sinceDay < dayDuration)
             {
-                double p = (nowMin - nightMin) / fadeMin;
-                nightWeight = SmoothStep(p);
-                inTransition = true;
-            }
-            else if (nowMin >= nightMin + fadeMin && nowMin < dayMin)
-            {
-                nightWeight = 1.0;
-            }
-            else if (nowMin >= dayMin && nowMin < dayMin + fadeMin)
-            {
-                double p = (nowMin - dayMin) / fadeMin;
-                nightWeight = 1.0 - SmoothStep(p);
-                inTransition = true;
+                // Currently in the Day segment (starting with Night -> Day fade)
+                if (effectiveDayFade > 0.0 && sinceDay < effectiveDayFade)
+                {
+                    nightWeight = 1.0 - SmoothStep(sinceDay / effectiveDayFade);
+                    inTransition = true;
+                }
+                else
+                {
+                    nightWeight = 0.0;
+                }
             }
             else
             {
-                nightWeight = 0.0;
+                // Currently in the Night segment (starting with Day -> Night fade)
+                if (effectiveNightFade > 0.0 && sinceNight < effectiveNightFade)
+                {
+                    nightWeight = SmoothStep(sinceNight / effectiveNightFade);
+                    inTransition = true;
+                }
+                else
+                {
+                    nightWeight = 1.0;
+                }
             }
         }
 
@@ -156,6 +151,12 @@ public static class SolarCalculator
             NightStart = nightStart,
             Summary = $"{modeLabel}: Day {dayStart:hh\\:mm}, Night {nightStart:hh\\:mm} • {phase}"
         };
+    }
+
+    private static double WrapMinutes(double minutes)
+    {
+        double m = minutes % 1440.0;
+        return m < 0.0 ? m + 1440.0 : m;
     }
 
     private static double SmoothStep(double t)

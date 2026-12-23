@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using LumaTray.Models;
 
 namespace LumaTray.Services;
@@ -116,16 +117,34 @@ public sealed class StorageService
                         .Distinct(StringComparer.OrdinalIgnoreCase)
                         .ToList();
 
-                    config.AppProfiles = (config.AppProfiles ?? [])
-                        .Where(r => r is not null && !string.IsNullOrWhiteSpace(r.ProcessName))
-                        .Select(r => new AppProfileRule
+                    var seenProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var cleanProfiles = new List<AppProfileRule>();
+                    foreach (AppProfileRule? r in config.AppProfiles ?? [])
+                    {
+                        if (r is null || string.IsNullOrWhiteSpace(r.ProcessName))
                         {
-                            ProcessName = Path.GetFileName(r.ProcessName.Trim()),
-                            Action = r.Action,
+                            continue;
+                        }
+
+                        string cleanExe = Path.GetFileName(r.ProcessName.Trim());
+                        if (string.IsNullOrWhiteSpace(cleanExe) || !seenProcesses.Add(cleanExe))
+                        {
+                            continue;
+                        }
+
+                        AppProfileAction validAction = Enum.IsDefined(typeof(AppProfileAction), r.Action)
+                            ? r.Action
+                            : AppProfileAction.ApplyPreset;
+
+                        cleanProfiles.Add(new AppProfileRule
+                        {
+                            ProcessName = cleanExe,
+                            Action = validAction,
                             PresetName = string.IsNullOrWhiteSpace(r.PresetName) ? null : r.PresetName.Trim(),
                             Enabled = r.Enabled
-                        })
-                        .ToList();
+                        });
+                    }
+                    config.AppProfiles = cleanProfiles;
 
                     config.Schedule = (config.Schedule ?? new ScheduleConfig()).Clamped();
                     config.Hotkeys = (config.Hotkeys ?? new HotkeyConfig()).Normalized();
@@ -141,17 +160,18 @@ public sealed class StorageService
         return new AppConfig();
     }
 
-    public void SaveConfig(AppConfig config)
+    public bool SaveConfig(AppConfig config)
     {
         try
         {
             Directory.CreateDirectory(DataDirectory);
             string json = JsonSerializer.Serialize(config, JsonOptions);
             WriteAllTextAtomic(ConfigPath, json);
+            return true;
         }
         catch
         {
-            // Ignore transient IO failures during exit/sleep
+            return false;
         }
     }
 
@@ -177,12 +197,13 @@ public sealed class StorageService
         return [];
     }
 
-    public void SaveCustomPresets(IEnumerable<ColorPreset> customPresets)
+    public List<ColorPreset> SaveCustomPresets(IEnumerable<ColorPreset> customPresets)
     {
         Directory.CreateDirectory(DataDirectory);
         List<ColorPreset> sanitized = SanitizeCustomPresets(customPresets);
         string json = JsonSerializer.Serialize(sanitized, JsonOptions);
         WriteAllTextAtomic(PresetsPath, json);
+        return sanitized;
     }
 
     public void ExportPresetsToFile(string filePath, IEnumerable<ColorPreset> presets)
@@ -298,7 +319,20 @@ public sealed class StorageService
         try
         {
             File.WriteAllText(tempPath, content);
-            File.Move(tempPath, targetPath, overwrite: true);
+
+            const int maxAttempts = 3;
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    File.Move(tempPath, targetPath, overwrite: true);
+                    break;
+                }
+                catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt < maxAttempts)
+                {
+                    Thread.Sleep(25 * attempt);
+                }
+            }
         }
         catch
         {

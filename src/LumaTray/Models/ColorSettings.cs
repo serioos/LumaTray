@@ -183,6 +183,24 @@ public sealed class ColorSettings
                ColorVisionMode == other.ColorVisionMode;
     }
 
+    public bool LutEquals(ColorSettings? other)
+    {
+        if (other is null)
+        {
+            return false;
+        }
+
+        return GammaEquals(other) &&
+               Brightness == other.Brightness &&
+               Contrast == other.Contrast &&
+               ColorTemperature == other.ColorTemperature &&
+               Tint == other.Tint &&
+               RedGain == other.RedGain &&
+               GreenGain == other.GreenGain &&
+               BlueGain == other.BlueGain &&
+               BlackLevel == other.BlackLevel;
+    }
+
     public bool GammaEquals(ColorSettings? other)
     {
         if (other is null)

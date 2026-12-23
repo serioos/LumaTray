@@ -11,6 +11,7 @@ internal static class Program
 {
     private const string MutexName = "Local\\LumaTray_SingleInstance_Mutex";
     public static uint ShowWindowMessage { get; private set; }
+    internal static volatile bool IsCrashExiting;
 
     [STAThread]
     private static void Main(string[] args)
@@ -36,11 +37,16 @@ internal static class Program
         var storageService = new StorageService();
         using var displayService = new DisplayColorService();
 
-        void RestoreDisplayOnCrash()
+        void RestoreDisplayOnCrash(bool disposeService)
         {
+            IsCrashExiting = true;
             try
             {
                 displayService.ResetToSystemDefaults();
+                if (disposeService)
+                {
+                    displayService.Dispose();
+                }
             }
             catch
             {
@@ -51,7 +57,7 @@ internal static class Program
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) =>
         {
-            RestoreDisplayOnCrash();
+            RestoreDisplayOnCrash(disposeService: true);
             MessageBox.Show(
                 $"LumaTray encountered an unexpected error and restored your default display settings:\n\n{e.Exception.Message}",
                 "LumaTray Error",
@@ -59,7 +65,7 @@ internal static class Program
                 MessageBoxIcon.Error);
             Application.Exit();
         };
-        AppDomain.CurrentDomain.UnhandledException += (_, _) => RestoreDisplayOnCrash();
+        AppDomain.CurrentDomain.UnhandledException += (_, _) => RestoreDisplayOnCrash(disposeService: false);
 
         displayService.Initialize();
 
