@@ -254,38 +254,24 @@ public static class ColorMatrixMath
     {
         SetIdentity(step);
 
-        // Helper assigns column-vector 3x3 rows (rOut, gOut, bOut) into our row-vector 5x5 matrix.
-        void Set3x3(
-            double rr, double rg, double rb,
-            double gr, double gg, double gb,
-            double br, double bg, double bb)
-        {
-            // Output R = R*rr + G*rg + B*rb -> column 0
-            step[0] = rr; step[5] = rg; step[10] = rb;
-            // Output G = R*gr + G*gg + B*gb -> column 1
-            step[1] = gr; step[6] = gg; step[11] = gb;
-            // Output B = R*br + G*bg + B*bb -> column 2
-            step[2] = br; step[7] = bg; step[12] = bb;
-        }
-
         switch (mode)
         {
             case ColorVisionMode.ProtanopiaSimulate:
-                Set3x3(
+                SetColorMatrix3x3(step,
                     0.56667, 0.43333, 0.00000,
                     0.55833, 0.44167, 0.00000,
                     0.00000, 0.24167, 0.75833);
                 break;
 
             case ColorVisionMode.DeuteranopiaSimulate:
-                Set3x3(
+                SetColorMatrix3x3(step,
                     0.62500, 0.37500, 0.00000,
                     0.70000, 0.30000, 0.00000,
                     0.00000, 0.30000, 0.70000);
                 break;
 
             case ColorVisionMode.TritanopiaSimulate:
-                Set3x3(
+                SetColorMatrix3x3(step,
                     0.95000, 0.05000, 0.00000,
                     0.00000, 0.43333, 0.56667,
                     0.00000, 0.47500, 0.52500);
@@ -293,7 +279,7 @@ public static class ColorMatrixMath
 
             case ColorVisionMode.ProtanopiaCorrect:
                 // Daltonization: shift lost red-green contrast into green & blue channels while keeping grays neutral
-                Set3x3(
+                SetColorMatrix3x3(step,
                     1.00000, 0.00000, 0.00000,
                     0.30333, 0.69667, 0.00000,
                     0.30333, -0.30333, 1.00000);
@@ -301,7 +287,7 @@ public static class ColorMatrixMath
 
             case ColorVisionMode.DeuteranopiaCorrect:
                 // Daltonization: shift green-red error into red & blue channels while keeping grays neutral
-                Set3x3(
+                SetColorMatrix3x3(step,
                     0.73750, 0.26250, 0.00000,
                     0.00000, 1.00000, 0.00000,
                     -0.49000, 0.49000, 1.00000);
@@ -309,12 +295,27 @@ public static class ColorMatrixMath
 
             case ColorVisionMode.TritanopiaCorrect:
                 // Daltonization: shift blue-yellow error into red & green channels while keeping grays neutral
-                Set3x3(
+                SetColorMatrix3x3(step,
                     1.00000, 0.33250, -0.33250,
                     0.00000, 1.33250, -0.33250,
                     0.00000, 0.00000, 1.00000);
                 break;
         }
+    }
+
+    // Assigns column-vector 3x3 rows (rOut, gOut, bOut) into our row-vector 5x5 matrix.
+    private static void SetColorMatrix3x3(
+        Span<double> step,
+        double rr, double rg, double rb,
+        double gr, double gg, double gb,
+        double br, double bg, double bb)
+    {
+        // Output R = R*rr + G*rg + B*rb -> column 0
+        step[0] = rr; step[5] = rg; step[10] = rb;
+        // Output G = R*gr + G*gg + B*gb -> column 1
+        step[1] = gr; step[6] = gg; step[11] = gb;
+        // Output B = R*br + G*bg + B*bb -> column 2
+        step[2] = br; step[7] = bg; step[12] = bb;
     }
 
     public static (double R, double G, double B) TintToNormalizedRgb(int tint)
