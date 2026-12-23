@@ -2,6 +2,8 @@
 
 A lightweight, unintrusive, local-only, portable Windows 11 desktop app for real-time display color control from the system tray.
 
+<img width="442" height="678" alt="image" src="https://github.com/user-attachments/assets/61628dcd-10c4-4288-90fd-bafba33c3363" />
+
 ## Features
 
 - **Six Real-Time Display Controls**
